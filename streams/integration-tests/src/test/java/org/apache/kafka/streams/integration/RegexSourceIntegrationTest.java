@@ -358,6 +358,60 @@ public class RegexSourceIntegrationTest {
     }
 
     @Test
+    public void shouldRemoveTopicLevelMetricsWhenTopicIsRemovedFromTask() throws Exception {
+        final var topicA = "METRICS-TOPIC-A";
+        final var topicB = "METRICS-TOPIC-B";
+        final var assignedTopics = new CopyOnWriteArrayList<String>();
+
+        try {
+            CLUSTER.createTopics(topicA, topicB);
+
+            final var builder = new StreamsBuilder();
+            builder.<String, String>stream(Pattern.compile("METRICS-TOPIC-[A-Z]"))
+                .to(outputTopic, Produced.with(Serdes.String(), Serdes.String()));
+
+            streams = new KafkaStreams(builder.build(), streamsConfiguration, new DefaultKafkaClientSupplier() {
+                @Override
+                public Consumer<byte[], byte[]> getConsumer(final Map<String, Object> config) {
+                    return new KafkaConsumer<>(config, new ByteArrayDeserializer(), new ByteArrayDeserializer()) {
+                        @Override
+                        public void setRebalanceListener(final RebalanceListener listener) {
+                            super.setRebalanceListener(new TheRebalanceListener(assignedTopics, listener));
+                        }
+                    };
+                }
+            });
+            startApplicationAndWaitUntilRunning(streams);
+
+            // both topics are consumed by the same task, and each of them has its own topic-level metrics
+            TestUtils.waitForCondition(() -> assignedTopics.equals(List.of(topicA, topicB)), STREAM_TASKS_NOT_UPDATED);
+            TestUtils.waitForCondition(
+                () -> hasTopicLevelMetrics(topicA) && hasTopicLevelMetrics(topicB),
+                "Topic-level metrics of both topics should be registered"
+            );
+
+            // deleting one topic removes its partition from the task, while the task itself keeps running
+            CLUSTER.deleteTopic(topicA);
+            TestUtils.waitForCondition(() -> assignedTopics.equals(List.of(topicB)), STREAM_TASKS_NOT_UPDATED);
+
+            TestUtils.waitForCondition(
+                () -> !hasTopicLevelMetrics(topicA),
+                "Topic-level metrics of the removed topic should be removed"
+            );
+            assertTrue(hasTopicLevelMetrics(topicB));
+
+            streams.close();
+        } finally {
+            CLUSTER.deleteTopics(topicA, topicB);
+        }
+    }
+
+    private boolean hasTopicLevelMetrics(final String topic) {
+        return streams.metrics().keySet().stream()
+            .anyMatch(name -> name.group().equals("stream-topic-metrics") && topic.equals(name.tags().get("topic")));
+    }
+
+    @Test
     public void shouldAddStateStoreToRegexDefinedSource() throws Exception {
         final StoreBuilder<KeyValueStore<Object, Object>> storeBuilder = new MockKeyValueStoreBuilder("testStateStore", false);
         final long thirtySecondTimeout = 30 * 1000;
