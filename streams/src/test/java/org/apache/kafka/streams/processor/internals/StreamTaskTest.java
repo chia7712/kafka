@@ -101,6 +101,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -1302,6 +1303,61 @@ public class StreamTaskTest {
             (double) expectedBytes,
             getMetric("input-buffer-bytes", "%s-total", task.id().toString()).metricValue()
         );
+    }
+
+    @Test
+    public void shouldKeepInputBufferBytesTotalMetricAfterRevive() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTask(createConfig());
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        final ConsumerRecord<byte[], byte[]> record = getConsumerRecordWithOffsetAsTimestamp(partition1, 10, 101);
+        task.addRecords(partition1, singletonList(record));
+        assertInputBufferBytesTotal(consumerRecordSizeInBytes(record));
+
+        // the same steps as TaskManager#closeDirtyAndRevive
+        task.suspend();
+        task.closeDirty();
+        task.revive();
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        assertNotNull(
+            getMetric("input-buffer-bytes", "%s-total", task.id().toString()),
+            "input-buffer-bytes-total should still be registered after the task is revived"
+        );
+        task.addRecords(partition1, singletonList(record));
+        assertInputBufferBytesTotal(consumerRecordSizeInBytes(record));
+    }
+
+    @Test
+    public void shouldKeepAllTaskLevelMetricsAfterRevive() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTask(createConfig());
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        final Set<String> metricsBeforeRevive = taskLevelMetricNames();
+        assertTrue(metricsBeforeRevive.contains("input-buffer-bytes-total"));
+
+        // the same steps as TaskManager#closeDirtyAndRevive
+        task.suspend();
+        task.closeDirty();
+        task.revive();
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        assertEquals(metricsBeforeRevive, taskLevelMetricNames());
+    }
+
+    private Set<String> taskLevelMetricNames() {
+        return metrics.metrics().keySet().stream()
+            .filter(metricName -> "stream-task-metrics".equals(metricName.group()))
+            .map(MetricName::name)
+            .collect(Collectors.toCollection(TreeSet::new));
     }
 
     private void testMetricsForBuiltInMetricsVersionLatest() {
