@@ -1360,6 +1360,79 @@ public class StreamTaskTest {
             .collect(Collectors.toCollection(TreeSet::new));
     }
 
+    @Test
+    public void shouldDropBufferedRecordsAfterReviveWhenProcessorCloseSucceeds() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        final MockProcessorNode<Integer, Integer, Integer, Integer> node = new MockProcessorNode<>(10L);
+        task = createStatelessTaskWithPunctuatingTopology(node);
+
+        bufferOneRecordThenCloseDirtyAndRevive();
+
+        assertEquals(0, task.numBuffered());
+        assertEquals(0L, task.totalBytesBuffered());
+        assertFalse(task.process(0L));
+    }
+
+    @Test
+    public void shouldDropBufferedRecordsAfterReviveWhenProcessorCloseThrows() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
+
+        bufferOneRecordThenCloseDirtyAndRevive();
+
+        assertEquals(
+            0,
+            task.numBuffered(),
+            "the records buffered before the task was closed dirty should be dropped"
+        );
+        assertEquals(0L, task.totalBytesBuffered());
+    }
+
+    @Test
+    public void shouldNotProcessStaleRecordAfterReviveWhenProcessorCloseThrows() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
+
+        bufferOneRecordThenCloseDirtyAndRevive();
+
+        assertFalse(
+            task.process(0L),
+            "a revived task should not process a record buffered before it was closed dirty"
+        );
+    }
+
+    private MockProcessorNode<Integer, Integer, Integer, Integer> processorNodeFailingOnClose() {
+        return new MockProcessorNode<>(10L) {
+            @Override
+            public void close() {
+                // ProcessorNode#close wraps an exception from the user's Processor#close in a StreamsException
+                throw new StreamsException("failed to close processor");
+            }
+        };
+    }
+
+    private void bufferOneRecordThenCloseDirtyAndRevive() {
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestamp(partition1, 10, 101)));
+        assertEquals(1, task.numBuffered());
+
+        // the same steps as TaskManager#closeDirtyAndRevive, which swallows the exception thrown by suspend
+        try {
+            task.suspend();
+        } catch (final RuntimeException swallow) {
+            // the task is closing dirty
+        }
+        task.closeDirty();
+        task.revive();
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+    }
+
     private void testMetricsForBuiltInMetricsVersionLatest() {
         assertNull(getMetric("commit", "%s-latency-avg", "all"));
         assertNull(getMetric("commit", "%s-latency-max", "all"));
