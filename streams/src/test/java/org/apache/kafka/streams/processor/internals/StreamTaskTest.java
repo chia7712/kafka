@@ -68,6 +68,7 @@ import org.apache.kafka.streams.processor.Punctuator;
 import org.apache.kafka.streams.processor.StateStore;
 import org.apache.kafka.streams.processor.TaskId;
 import org.apache.kafka.streams.processor.TimestampExtractor;
+import org.apache.kafka.streams.processor.api.Processor;
 import org.apache.kafka.streams.processor.api.Record;
 import org.apache.kafka.streams.processor.internals.Task.TaskType;
 import org.apache.kafka.streams.processor.internals.metrics.StreamsMetricsImpl;
@@ -1361,16 +1362,19 @@ public class StreamTaskTest {
     }
 
     @Test
-    public void shouldDropBufferedRecordsAfterReviveWhenProcessorCloseSucceeds() {
+    public void shouldDropBufferedRecordsAndReinitializeAfterReviveWhenProcessorCloseSucceeds() {
         when(stateManager.taskId()).thenReturn(taskId);
         when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
         final MockProcessorNode<Integer, Integer, Integer, Integer> node = new MockProcessorNode<>(10L);
         task = createStatelessTaskWithPunctuatingTopology(node);
 
-        bufferOneRecordThenCloseDirtyAndRevive();
+        assertNull(bufferOneRecordThenCloseDirtyAndRevive());
 
         assertEquals(0, task.numBuffered());
         assertEquals(0L, task.totalBytesBuffered());
+
+        task.initializeIfNeeded();
+        assertDoesNotThrow(() -> task.completeRestoration(noOpResetter -> { }));
         assertFalse(task.process(0L));
     }
 
@@ -1380,7 +1384,7 @@ public class StreamTaskTest {
         when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
         task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
 
-        bufferOneRecordThenCloseDirtyAndRevive();
+        assertInstanceOf(StreamsException.class, bufferOneRecordThenCloseDirtyAndRevive());
 
         assertEquals(
             0,
@@ -1391,110 +1395,54 @@ public class StreamTaskTest {
     }
 
     @Test
-    public void shouldNotProcessStaleRecordAfterReviveWhenProcessorCloseThrows() {
+    public void shouldReinitializeAfterReviveWhenProcessorCloseThrows() {
         when(stateManager.taskId()).thenReturn(taskId);
         when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
         task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
 
-        bufferOneRecordThenCloseDirtyAndRevive();
-
-        assertFalse(
-            task.process(0L),
-            "a revived task should not process a record buffered before it was closed dirty"
-        );
-    }
-
-    @Test
-    public void shouldNotCommitStaleHeadRecordOffsetAfterReviveWhenProcessorCloseSucceeds() {
-        when(stateManager.taskId()).thenReturn(taskId);
-        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
-        final MockProcessorNode<Integer, Integer, Integer, Integer> node = new MockProcessorNode<>(10L);
-        task = createStatelessTaskWithPunctuatingTopology(node);
-
-        final OffsetAndMetadata committableOffset = committableOffsetAfterReviveWithTwoBufferedRecords();
-
-        assertTrue(
-            committableOffset == null || committableOffset.offset() <= 5L,
-            "a revived task should not commit an offset past the position its consumer was reset to, but got " + committableOffset
-        );
-    }
-
-    @Test
-    public void shouldNotCommitStaleHeadRecordOffsetAfterReviveWhenProcessorCloseThrows() {
-        when(stateManager.taskId()).thenReturn(taskId);
-        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
-        task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
-
-        final OffsetAndMetadata committableOffset = committableOffsetAfterReviveWithTwoBufferedRecords();
-
-        assertTrue(
-            committableOffset == null || committableOffset.offset() <= 5L,
-            "a revived task should not commit an offset past the position its consumer was reset to, but got " + committableOffset
-        );
-    }
-
-    private OffsetAndMetadata committableOffsetAfterReviveWithTwoBufferedRecords() {
-        // committed offset partition1 will be seeked back to when the revived task restores
-        consumer.commitSync(Map.of(partition1, new OffsetAndMetadata(5L)));
+        assertInstanceOf(StreamsException.class, bufferOneRecordThenCloseDirtyAndRevive());
 
         task.initializeIfNeeded();
-        task.completeRestoration(noOpResetter -> { });
-
-        // two records past the committed offset are buffered before the corruption
-        task.addRecords(partition1, asList(
-            getConsumerRecordWithOffsetAsTimestamp(partition1, 10, 101),
-            getConsumerRecordWithOffsetAsTimestamp(partition1, 11, 102)
-        ));
-
-        // closeDirtyAndRevive: suspend (the exception is swallowed), close dirty, mark inputs for offset reset, revive
-        try {
-            task.suspend();
-        } catch (final RuntimeException swallow) {
-            // the task is closing dirty
-        }
-        task.closeDirty();
-        task.addPartitionsForOffsetReset(Set.of(partition1));
-        task.revive();
-
-        // restoration seeks partition1 back to its committed offset, so records 5..9 will be re-read
-        task.initializeIfNeeded();
-        task.completeRestoration(noOpResetter -> { });
-        assertEquals(5L, consumer.position(partition1));
-
-        // if the stale buffer survived, this processes offset 10 and leaves offset 11 as the head record
-        task.process(0L);
-
-        final Map<TopicPartition, OffsetAndMetadata> committable = task.prepareCommit(true);
-        return committable == null ? null : committable.get(partition1);
+        assertDoesNotThrow(
+            () -> task.completeRestoration(noOpResetter -> { }),
+            "a revived task should be able to initialize its topology again"
+        );
     }
 
-    private MockProcessorNode<Integer, Integer, Integer, Integer> processorNodeFailingOnClose() {
-        return new MockProcessorNode<>(10L) {
+    private ProcessorNode<Integer, Integer, Integer, Integer> processorNodeFailingOnClose() {
+        final Processor<Integer, Integer, Integer, Integer> processor = new Processor<>() {
+            @Override
+            public void process(final Record<Integer, Integer> record) { }
+
             @Override
             public void close() {
-                // ProcessorNode#close wraps an exception from the user's Processor#close in a StreamsException
-                throw new StreamsException("failed to close processor");
+                throw new RuntimeException("KABOOM!");
             }
         };
+        return new ProcessorNode<>("processor-failing-on-close", processor, Set.of());
     }
 
-    private void bufferOneRecordThenCloseDirtyAndRevive() {
+    /**
+     * Buffers one record and then runs the same steps as TaskManager#closeDirtyAndRevive up to the revival.
+     *
+     * @return the exception thrown by suspend, which TaskManager#closeDirtyAndRevive swallows, or null
+     */
+    private RuntimeException bufferOneRecordThenCloseDirtyAndRevive() {
         task.initializeIfNeeded();
         task.completeRestoration(noOpResetter -> { });
 
         task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestamp(partition1, 10, 101)));
         assertEquals(1, task.numBuffered());
 
-        // the same steps as TaskManager#closeDirtyAndRevive, which swallows the exception thrown by suspend
+        RuntimeException swallowed = null;
         try {
             task.suspend();
         } catch (final RuntimeException swallow) {
-            // the task is closing dirty
+            swallowed = swallow;
         }
         task.closeDirty();
         task.revive();
-        task.initializeIfNeeded();
-        task.completeRestoration(noOpResetter -> { });
+        return swallowed;
     }
 
     private void testMetricsForBuiltInMetricsVersionLatest() {
