@@ -1404,6 +1404,70 @@ public class StreamTaskTest {
         );
     }
 
+    @Test
+    public void shouldNotCommitStaleHeadRecordOffsetAfterReviveWhenProcessorCloseSucceeds() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        final MockProcessorNode<Integer, Integer, Integer, Integer> node = new MockProcessorNode<>(10L);
+        task = createStatelessTaskWithPunctuatingTopology(node);
+
+        final OffsetAndMetadata committableOffset = committableOffsetAfterReviveWithTwoBufferedRecords();
+
+        assertTrue(
+            committableOffset == null || committableOffset.offset() <= 5L,
+            "a revived task should not commit an offset past the position its consumer was reset to, but got " + committableOffset
+        );
+    }
+
+    @Test
+    public void shouldNotCommitStaleHeadRecordOffsetAfterReviveWhenProcessorCloseThrows() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTaskWithPunctuatingTopology(processorNodeFailingOnClose());
+
+        final OffsetAndMetadata committableOffset = committableOffsetAfterReviveWithTwoBufferedRecords();
+
+        assertTrue(
+            committableOffset == null || committableOffset.offset() <= 5L,
+            "a revived task should not commit an offset past the position its consumer was reset to, but got " + committableOffset
+        );
+    }
+
+    private OffsetAndMetadata committableOffsetAfterReviveWithTwoBufferedRecords() {
+        // committed offset partition1 will be seeked back to when the revived task restores
+        consumer.commitSync(Map.of(partition1, new OffsetAndMetadata(5L)));
+
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        // two records past the committed offset are buffered before the corruption
+        task.addRecords(partition1, asList(
+            getConsumerRecordWithOffsetAsTimestamp(partition1, 10, 101),
+            getConsumerRecordWithOffsetAsTimestamp(partition1, 11, 102)
+        ));
+
+        // closeDirtyAndRevive: suspend (the exception is swallowed), close dirty, mark inputs for offset reset, revive
+        try {
+            task.suspend();
+        } catch (final RuntimeException swallow) {
+            // the task is closing dirty
+        }
+        task.closeDirty();
+        task.addPartitionsForOffsetReset(Set.of(partition1));
+        task.revive();
+
+        // restoration seeks partition1 back to its committed offset, so records 5..9 will be re-read
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+        assertEquals(5L, consumer.position(partition1));
+
+        // if the stale buffer survived, this processes offset 10 and leaves offset 11 as the head record
+        task.process(0L);
+
+        final Map<TopicPartition, OffsetAndMetadata> committable = task.prepareCommit(true);
+        return committable == null ? null : committable.get(partition1);
+    }
+
     private MockProcessorNode<Integer, Integer, Integer, Integer> processorNodeFailingOnClose() {
         return new MockProcessorNode<>(10L) {
             @Override
