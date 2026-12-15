@@ -142,6 +142,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -2832,6 +2833,121 @@ public class StreamThreadTest {
             runOnce(processingThreadsEnabled);
             assertTrue(processed.get());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void shouldKeepRunningAfterRevivingCorruptedTaskWhenProcessorCloseSucceeds(final boolean processingThreadsEnabled) throws Exception {
+        runUntilCorruptedTaskIsReinitialized(processingThreadsEnabled, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void shouldKeepRunningAfterRevivingCorruptedTaskWhenProcessorCloseThrows(final boolean processingThreadsEnabled) throws Exception {
+        runUntilCorruptedTaskIsReinitialized(processingThreadsEnabled, true);
+    }
+
+    /**
+     * Calls {@link StreamThread#run()} on the test thread. The only record makes the processor throw a
+     * {@link TaskCorruptedException}, so the run loop closes the task dirty and revives it. The thread is shut down
+     * from {@link Processor#init(ProcessorContext)} once the revived task is initialized again.
+     */
+    private void runUntilCorruptedTaskIsReinitialized(final boolean processingThreadsEnabled,
+                                                      final boolean throwOnClose) throws Exception {
+        final StreamsConfig config = new StreamsConfig(configProps(false, processingThreadsEnabled));
+        thread = createStreamThread(CLIENT_ID, config, new MockTime(1));
+
+        final String storeName = "store";
+        final String storeChangelog = "stream-thread-test-store-changelog";
+        final TopicPartition storeChangelogTopicPartition = new TopicPartition(storeChangelog, 1);
+
+        internalTopologyBuilder.addSource(null, "name", null, null, null, topic1);
+        final AtomicInteger numInits = new AtomicInteger(0);
+        final AtomicBoolean shouldThrowOnClose = new AtomicBoolean(throwOnClose);
+        internalTopologyBuilder.addProcessor(
+            "proc",
+            (ProcessorSupplier<Object, Object, Object, Object>) () -> new Processor<Object, Object, Object, Object>() {
+                @Override
+                public void init(final ProcessorContext<Object, Object> context) {
+                    if (numInits.incrementAndGet() == 2) {
+                        // the revived task is initialized again, so there is nothing more to wait for
+                        thread.shutdown(CloseOptions.GroupMembershipOperation.LEAVE_GROUP);
+                    }
+                }
+
+                @Override
+                public void process(final Record<Object, Object> record) {
+                    throw new TaskCorruptedException(singleton(task1));
+                }
+
+                @Override
+                public void close() {
+                    if (shouldThrowOnClose.get()) {
+                        throw new RuntimeException("KABOOM!");
+                    }
+                }
+            },
+            "name"
+        );
+        internalTopologyBuilder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(storeName),
+                        Serdes.String(),
+                        Serdes.String()
+                ),
+                "proc"
+        );
+        internalTopologyBuilder.buildTopology();
+
+        final MockConsumer<byte[], byte[]> mockConsumer = (MockConsumer<byte[], byte[]>) thread.mainConsumer();
+        mockConsumer.updateBeginningOffsets(mkMap(
+                mkEntry(t1p1, 0L)
+        ));
+
+        final MockConsumer<byte[], byte[]> restoreConsumer = (MockConsumer<byte[], byte[]>) thread.restoreConsumer();
+        restoreConsumer.updateBeginningOffsets(mkMap(
+                mkEntry(storeChangelogTopicPartition, 0L)
+        ));
+        final MockAdminClient admin = (MockAdminClient) thread.adminClient();
+        admin.updateEndOffsets(singletonMap(storeChangelogTopicPartition, 0L));
+
+        // the first poll of the run loop assigns the task, and buffers the record which corrupts it
+        mockConsumer.schedulePollTask(() -> {
+            final Map<TaskId, Set<TopicPartition>> activeTasks = new HashMap<>();
+            activeTasks.put(task1, Collections.singleton(t1p1));
+            thread.taskManager().handleAssignment(activeTasks, emptyMap());
+            // the run loop has subscribed the consumer already, so this invokes the rebalance listener of the thread
+            mockConsumer.rebalance(Collections.singleton(t1p1));
+            addRecord(mockConsumer, 0L);
+        });
+
+        final AtomicReference<Throwable> uncaughtException = new AtomicReference<>();
+        thread.setStreamsUncaughtExceptionHandler(uncaughtException::set);
+
+        // stop the run loop if the thread neither dies nor initializes the revived task again
+        final Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(30_000L);
+                thread.shutdown(CloseOptions.GroupMembershipOperation.LEAVE_GROUP);
+            } catch (final InterruptedException e) {
+                // the run loop has finished in time
+            }
+        }, "run-loop-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        try {
+            thread.run();
+        } finally {
+            watchdog.interrupt();
+            watchdog.join();
+            shouldThrowOnClose.set(false);
+        }
+
+        assertEquals(StreamThread.State.DEAD, thread.state());
+        if (uncaughtException.get() != null) {
+            throw new AssertionError("the stream thread died instead of initializing the revived task again", uncaughtException.get());
+        }
+        assertEquals(2, numInits.get(), "the revived task was never initialized again");
     }
 
     private void testNotCloseTaskAndRemoveFromTaskManagerInCommitTransactionWhenCommitting(final RuntimeException e, final boolean processingThreadsEnabled) {
