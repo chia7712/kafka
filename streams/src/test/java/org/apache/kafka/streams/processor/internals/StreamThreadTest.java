@@ -2707,6 +2707,133 @@ public class StreamThreadTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void shouldReinitializeRevivedTasksWhenProcessorCloseThrows(final boolean processingThreadsEnabled) throws Exception {
+        final StreamsConfig config = new StreamsConfig(configProps(false, processingThreadsEnabled));
+        thread = createStreamThread(CLIENT_ID, config, new MockTime(1));
+
+        final String storeName = "store";
+        final String storeChangelog = "stream-thread-test-store-changelog";
+        final TopicPartition storeChangelogTopicPartition = new TopicPartition(storeChangelog, 1);
+
+        internalTopologyBuilder.addSource(null, "name", null, null, null, topic1);
+        final AtomicBoolean shouldThrow = new AtomicBoolean(false);
+        final AtomicBoolean processed = new AtomicBoolean(false);
+        final AtomicBoolean shouldThrowOnClose = new AtomicBoolean(false);
+        internalTopologyBuilder.addProcessor(
+            "proc",
+            (ProcessorSupplier<Object, Object, Object, Object>) () -> new Processor<Object, Object, Object, Object>() {
+                @Override
+                public void process(final Record<Object, Object> record) {
+                    if (shouldThrow.get()) {
+                        throw new TaskCorruptedException(singleton(task1));
+                    } else {
+                        processed.set(true);
+                    }
+                }
+
+                @Override
+                public void close() {
+                    if (shouldThrowOnClose.get()) {
+                        throw new RuntimeException("KABOOM!");
+                    }
+                }
+            },
+            "name"
+        );
+        internalTopologyBuilder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                        Stores.persistentKeyValueStore(storeName),
+                        Serdes.String(),
+                        Serdes.String()
+                ),
+                "proc"
+        );
+        internalTopologyBuilder.buildTopology();
+
+        thread.setState(StreamThread.State.STARTING);
+        thread.taskManager().init();
+        thread.rebalanceListener().onPartitionsRevoked(Collections.emptySet(), rebalanceConsumer);
+
+        final Map<TaskId, Set<TopicPartition>> activeTasks = new HashMap<>();
+        final List<TopicPartition> assignedPartitions = new ArrayList<>();
+
+        // assign single partition
+        assignedPartitions.add(t1p1);
+        activeTasks.put(task1, Collections.singleton(t1p1));
+
+        thread.taskManager().handleAssignment(activeTasks, emptyMap());
+
+        final MockConsumer<byte[], byte[]> mockConsumer = (MockConsumer<byte[], byte[]>) thread.mainConsumer();
+        mockConsumer.assign(assignedPartitions);
+        mockConsumer.updateBeginningOffsets(mkMap(
+                mkEntry(t1p1, 0L)
+        ));
+
+        final MockConsumer<byte[], byte[]> restoreConsumer = (MockConsumer<byte[], byte[]>) thread.restoreConsumer();
+        restoreConsumer.updateBeginningOffsets(mkMap(
+                mkEntry(storeChangelogTopicPartition, 0L)
+        ));
+        final MockAdminClient admin = (MockAdminClient) thread.adminClient();
+        admin.updateEndOffsets(singletonMap(storeChangelogTopicPartition, 0L));
+
+        thread.rebalanceListener().onPartitionsAssigned(assignedPartitions, rebalanceConsumer);
+
+
+        // the first iteration completes the restoration
+        runOnce(processingThreadsEnabled);
+        assertEquals(1, thread.readOnlyActiveTasks().size());
+
+        // the second transits to running and unpause the input
+        runOnce(processingThreadsEnabled);
+
+        // the third actually polls, processes the record, and throws the corruption exception
+        TestUtils.waitForCondition(
+            () -> thread.taskManager().checkStateUpdater(
+                mockTime.milliseconds(),
+                topicPartitions -> mockConsumer.seekToBeginning(singleton(t1p1))
+            ),
+            10 * 1000,
+            "State updater never returned tasks.");
+        addRecord(mockConsumer, 0L);
+        shouldThrow.set(true);
+        final TaskCorruptedException taskCorruptedException;
+        if (processingThreadsEnabled) {
+            taskCorruptedException = assertThrows(TaskCorruptedException.class, () -> runUntilTimeoutOrException(() -> runOnce(processingThreadsEnabled)));
+        } else {
+            taskCorruptedException = assertThrows(TaskCorruptedException.class, () -> runOnce(processingThreadsEnabled));
+        }
+
+        // Now, we can handle the corruption; Processor#close throws while the corrupted task is suspended,
+        // and TaskManager#closeDirtyAndRevive swallows that exception
+        shouldThrowOnClose.set(true);
+        thread.taskManager().handleCorruption(taskCorruptedException.corruptedTasks());
+        shouldThrowOnClose.set(false);
+        TestUtils.waitForCondition(
+            () -> thread.taskManager().checkStateUpdater(
+                mockTime.milliseconds(),
+                topicPartitions -> mockConsumer.seekToBeginning(singleton(t1p1))
+            ),
+            10 * 1000,
+            "State updater never returned tasks.");
+        // again, complete the restoration
+        runOnce(processingThreadsEnabled);
+        // transit to running and unpause
+        runOnce(processingThreadsEnabled);
+        // process the record
+        addRecord(mockConsumer, 0L);
+        shouldThrow.set(false);
+        assertFalse(processed.get());
+        if (processingThreadsEnabled) {
+            assertTrue(runUntilTimeoutOrCondition(() -> runOnce(processingThreadsEnabled), processed::get));
+        } else {
+            runOnce(processingThreadsEnabled);
+            runOnce(processingThreadsEnabled);
+            assertTrue(processed.get());
+        }
+    }
+
     private void testNotCloseTaskAndRemoveFromTaskManagerInCommitTransactionWhenCommitting(final RuntimeException e, final boolean processingThreadsEnabled) {
         // only have source but no sink so that we would not get fenced in producer.send
         internalTopologyBuilder.addSource(null, "source", null, null, null, topic1);
