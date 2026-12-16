@@ -64,6 +64,7 @@ import joptsimple.OptionException;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.OFFSETS_TOPIC_PARTITIONS_CONFIG;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.OFFSETS_TOPIC_REPLICATION_FACTOR_CONFIG;
+import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.STREAMS_GROUP_HEARTBEAT_INTERVAL_MS_CONFIG;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.STREAMS_GROUP_MIN_HEARTBEAT_INTERVAL_MS_CONFIG;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.STREAMS_GROUP_MIN_SESSION_TIMEOUT_MS_CONFIG;
 import static org.apache.kafka.coordinator.group.GroupCoordinatorConfig.STREAMS_GROUP_TOPOLOGY_DESCRIPTION_PLUGIN_CLASS_CONFIG;
@@ -80,6 +81,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
         @ClusterConfigProperty(key = GROUP_INITIAL_REBALANCE_DELAY_MS_CONFIG, value = "0"),
         @ClusterConfigProperty(key = STREAMS_GROUP_MIN_SESSION_TIMEOUT_MS_CONFIG, value = "100"),
         @ClusterConfigProperty(key = STREAMS_GROUP_MIN_HEARTBEAT_INTERVAL_MS_CONFIG, value = "100"),
+        // The default streams heartbeat interval is 5s, so a rebalance that needs a few
+        // heartbeat round trips can outlast the 15s waits in this test.
+        @ClusterConfigProperty(key = STREAMS_GROUP_HEARTBEAT_INTERVAL_MS_CONFIG, value = "500"),
         // Configure the topology description plugin explicitly rather than relying on
         // EmbeddedKafkaCluster's default: testDescribeStreamsGroupWithTopologyOption
         // depends on it, and without a plugin the --topology option would time out
@@ -254,8 +258,7 @@ public class DescribeStreamsGroupTest {
         // a heartbeat, so retry until the broker-side plugin has it stored. Until then the
         // command reports that no description is stored and exits non-zero, so the exit code
         // is not asserted inside the retry loop. The solicit -> push -> store round trip can
-        // take a couple of heartbeat intervals (5s each on this cluster), so allow a timeout
-        // well above that.
+        // take a couple of heartbeat intervals, so allow a timeout well above that.
         TestUtils.waitForCondition(() -> {
             String output = ToolsTestUtils.grabConsoleOutput(() -> StreamsGroupCommand.execute(args.toArray(new String[0])));
             out.set(output);
