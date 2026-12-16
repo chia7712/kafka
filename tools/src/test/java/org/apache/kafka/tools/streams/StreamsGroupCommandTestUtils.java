@@ -50,10 +50,12 @@ public final class StreamsGroupCommandTestUtils {
     }
 
     public static void startApplicationAndWaitUntilRunning(final KafkaStreams streams) throws InterruptedException {
+        final long dsgtStart = System.nanoTime();
         streams.start();
         TestUtils.waitForCondition(
             () -> streams.state() == KafkaStreams.State.RUNNING,
             "Streams application did not reach the RUNNING state.");
+        System.out.println("DSGT-TIMING startup took " + (System.nanoTime() - dsgtStart) / 1_000_000 + " ms");
     }
 
     public static void produce(final ClusterInstance cluster,

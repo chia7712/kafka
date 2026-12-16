@@ -2764,6 +2764,17 @@ project(':tools:tools-api') {
 }
 
 project(':tools') {
+  // TEST ONLY: repeat DescribeStreamsGroupTest and its copies, print step timings
+  test {
+    systemProperty("kafka.cluster.test.repeat", "10")
+    filter {
+      includeTestsMatching 'org.apache.kafka.tools.streams.DescribeStreamsGroupTest*'
+      failOnNoMatchingTests = false
+    }
+    onOutput { desc, event ->
+      if (event.message.startsWith("DSGT-TIMING")) println("${desc.className} ${event.message.trim()}")
+    }
+  }
   base {
     archivesName = "kafka-tools"
   }
