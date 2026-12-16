@@ -397,6 +397,7 @@ public class DescribeStreamsGroupTest {
         Set<List<String>> expectedRows,
         List<Integer> dontCareIndices
     ) throws InterruptedException {
+        final long dsgtStart = System.nanoTime();
         final AtomicReference<String> out = new AtomicReference<>("");
         TestUtils.waitForCondition(() -> {
             String output = ToolsTestUtils.grabConsoleOutput(() -> assertEquals(0, StreamsGroupCommand.execute(args.toArray(new String[0]))));
@@ -424,6 +425,7 @@ public class DescribeStreamsGroupTest {
                         }).collect(Collectors.toSet())
                 );
         }, () -> String.format("Expected header=%s and groups=%s, but found:%n%s", expectedHeader, expectedRows, out.get()));
+        System.out.println("DSGT-TIMING " + String.join(" ", args.subList(2, args.size())) + " took " + (System.nanoTime() - dsgtStart) / 1_000_000 + " ms");
     }
 
     private static void validateDescribeOutput(
@@ -432,6 +434,7 @@ public class DescribeStreamsGroupTest {
         Map<String, Set<List<String>>> expectedRows,
         List<Integer> dontCareIndices
     ) throws InterruptedException {
+        final long dsgtStart = System.nanoTime();
         final AtomicReference<String> out = new AtomicReference<>("");
         TestUtils.waitForCondition(() -> {
             String output = ToolsTestUtils.grabConsoleOutput(() -> assertEquals(0, StreamsGroupCommand.execute(args.toArray(new String[0]))));
@@ -468,6 +471,7 @@ public class DescribeStreamsGroupTest {
 
             return compareResult;
         }, () -> String.format("Expected header=%s and groups=%s, but found:%n%s", expectedHeader, expectedRows, out.get()));
+        System.out.println("DSGT-TIMING " + String.join(" ", args.subList(2, args.size())) + " took " + (System.nanoTime() - dsgtStart) / 1_000_000 + " ms");
     }
 
     private static Map<String, Set<List<String>>> splitOutputByGroup(String[] lines) {
