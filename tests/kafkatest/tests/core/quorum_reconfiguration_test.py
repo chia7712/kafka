@@ -17,7 +17,7 @@ import json
 import re
 
 from functools import partial
-from typing import List
+from typing import Dict, List
 
 from ducktape.cluster.cluster import ClusterNode
 from ducktape.mark import matrix
@@ -169,6 +169,118 @@ class TestQuorumReconfiguration(ProduceConsumeValidateTest):
                                                            controller_quorum.node_id_as_isolated_controller(inactive_controller),
                                                            inactive_controller,
                                                            [self.kafka.idx(node) for node in self.kafka.nodes]))
+
+    def quorum_status(self):
+        """
+        :return: the leader id and the (id, directory id) pairs of the voters and the observers
+        """
+        output = self.kafka.describe_quorum()
+        leader_id = int(re.search(r"LeaderId:\s*(-?\d+)", output).group(1))
+        voters, observers = ({(node["id"], node["directoryId"]) for node in json_from_line(pattern, output)}
+                             for pattern in (r"CurrentVoters:.*", r"CurrentObservers:.*"))
+        return leader_id, voters, observers
+
+    def wait_for_quorum(self, condition, err_msg: str):
+        # The describe command fails while the quorum has no leader
+        wait_until(lambda: condition(*self.quorum_status()), timeout_sec=120, backoff_sec=1,
+                   retry_on_exc=True, err_msg=err_msg)
+
+    def replace_wiped_voter(self, controllers: Dict[int, ClusterNode]):
+        """
+        Wipes the active controller, starts it again, and then replaces its lost voter.
+
+        :param controllers: node objects of the controllers by node id. All of them are voters
+        """
+        controller_quorum = self.kafka.controller_quorum
+        wiped_id, voters, _ = self.quorum_status()
+        wiped_node = controllers[wiped_id]
+        lost_voter = next(voter for voter in voters if voter[0] == wiped_id)
+        remaining_voters = voters - {lost_voter}
+
+        controller_quorum.stop_node(wiped_node, clean_shutdown=False)
+        controller_quorum.clean_node(wiped_node)
+        # If the controller comes back before the others elect a new leader, they tell it that it is still the leader and
+        # it dies, because the raft client compares only the replica id with the leader id
+        self.wait_for_quorum(lambda leader_id, *_: leader_id in controllers and leader_id != wiped_id,
+                             "The remaining controllers did not elect a new leader")
+        controller_quorum.start_node(wiped_node)
+
+        # The controller has a new directory id, so it must be an observer. The lost voter is still in the voter set
+        self.wait_for_quorum(lambda leader_id, current_voters, observers:
+                             leader_id != wiped_id and current_voters == voters and
+                             any(observer[0] == wiped_id and observer != lost_voter for observer in observers),
+                             "The wiped controller did not come back as an observer")
+
+        controller_quorum.remove_controller(*lost_voter)
+        self.wait_for_quorum(lambda _, current_voters, __: current_voters == remaining_voters,
+                             "The lost voter was not removed")
+
+        controller_quorum.add_controller(wiped_id, wiped_node)
+        self.wait_for_quorum(lambda _, current_voters, __:
+                             len(current_voters) == len(voters) and current_voters > remaining_voters and
+                             lost_voter not in current_voters and
+                             {voter[0] for voter in current_voters} == set(controllers),
+                             "The wiped controller did not become a voter again")
+
+        # Combined mode loses the partition data as well
+        wait_until(lambda: all(len(self.kafka.isr_idx_list(self.topic, partition)) == self.replication_factor
+                               for partition in range(self.partitions)),
+                   timeout_sec=120, backoff_sec=1, err_msg="The replicas did not catch up")
+
+        # With another voter down, nothing can be committed without the vote of the new one
+        stopped_node = controllers[next(voter[0] for voter in remaining_voters)]
+        controller_quorum.stop_node(stopped_node)
+        self.kafka.create_topic({"topic": "topic_after_replacement",
+                                 "partitions": 1,
+                                 "replication-factor": 1,
+                                 "if-not-exists": True})
+        controller_quorum.start_node(stopped_node)
+
+    @cluster(num_nodes=5)
+    @matrix(metadata_quorum=[combined_kraft])
+    @cluster(num_nodes=8)
+    @matrix(metadata_quorum=[isolated_kraft])
+    def test_replace_wiped_voter(self, metadata_quorum):
+        """
+        Tests that a controller which lost its disk does not come back as a voter, and that it can be added to the
+        quorum again after its lost voter is removed. Produces and consumes in the meantime.
+        """
+        self.kafka = KafkaService(self.test_context,
+                                  num_nodes=3,
+                                  zk=None,
+                                  version=DEV_BRANCH,
+                                  controller_num_nodes_override=3,
+                                  dynamicRaftQuorum=True)
+        controller_quorum = self.kafka.controller_quorum
+        if metadata_quorum == combined_kraft:
+            controllers = {self.kafka.idx(node): node for node in self.kafka.nodes}
+            self.kafka.start(nodes_to_skip=self.kafka.nodes[1:])
+        else:
+            controllers = {controller_quorum.node_id_as_isolated_controller(node): node for node in controller_quorum.nodes}
+            self.kafka.start(isolated_controllers_to_skip=controller_quorum.nodes[1:])
+
+        # The first controller is the only voter, so add the others
+        for controller_id, node in list(controllers.items())[1:]:
+            controller_quorum.add_broker(node)
+            self.wait_for_quorum(lambda _, __, observers: controller_id in {observer[0] for observer in observers},
+                                 "Controller %d did not join as an observer" % controller_id)
+            controller_quorum.add_controller(controller_id, node)
+            self.wait_for_quorum(lambda _, voters, __: controller_id in {voter[0] for voter in voters},
+                                 "Controller %d did not become a voter" % controller_id)
+
+        self.kafka.create_topic({"topic": self.topic,
+                                 "partitions": self.partitions,
+                                 "replication-factor": self.replication_factor,
+                                 "configs": {"min.insync.replicas": 2}})
+
+        self.producer = VerifiableProducer(self.test_context, self.num_producers, self.kafka,
+                                           self.topic, throughput=self.producer_throughput,
+                                           message_validator=is_int, compression_types=["none"],
+                                           version=DEV_BRANCH)
+        self.consumer = ConsoleConsumer(self.test_context, self.num_consumers, self.kafka,
+                                        self.topic, consumer_timeout_ms=60000,
+                                        message_validator=is_int, version=DEV_BRANCH)
+        self.run_produce_consume_validate(core_test_action=lambda: self.replace_wiped_voter(controllers))
 
 def check_nodes_in_output(pattern: str, output: str, *node_ids: int):
     nodes = json_from_line(pattern, output)
