@@ -4,12 +4,12 @@
 # in it: 3 brokers and 1 controller as processes, load, faults and checks. No credentials, only GitHub and Maven Central.
 # Exit code: 0 clean, 2 at least one hard violation (evidence-*.tgz), 3 the harness or the cluster could not go on.
 set -uo pipefail
-RUN_MINUTES=60                 # load time over all attempts
-APPLY_FIX=0                    # 1: build with HW read first in UnifiedLog.lastStableOffset(), then that race counts as a violation
+RUN_MINUTES=660
+APPLY_FIX=1                    # 1: build with HW read first in UnifiedLog.lastStableOffset(), then that race counts as a violation
 COMMIT=b2eb1c8a445ec959bac0ff7b633d5c966f489fab
 export KNOWN_RACE=$((1 - APPLY_FIX))   # 1: count the lastStableOffset() read order race, do not stop for it
 export PARTS=16 PRODUCERS=40 TROUBLE=6 PLAIN=2 ROUND_SEC=240 BROKER_HEAP=3g LSO_POLLERS=4
-MAX_ATTEMPTS=5                 # a hard violation ends an attempt, then a fresh cluster goes on
+MAX_ATTEMPTS=30                # a hard violation ends an attempt, then a fresh cluster goes on
 
 if [ "${1:-}" != inner ]; then
   mkdir -p ~/results ~/lso
@@ -36,13 +36,14 @@ if [ -z "${SKIP_BUILD:-}" ]; then
   $ok || exit 3
 fi
 say "kafka $(git -c safe.directory='*' -C "$KAFKA" rev-parse HEAD)"
-CP="$(ls -d "$KAFKA"/core/build/dependant-libs-*)/*:$(echo "$KAFKA"/clients/build/libs/*.jar)"
+CP="$(ls -d "$KAFKA"/core/build/dependant-libs-*)/*:$(ls "$KAFKA"/clients/build/libs/*.jar | grep -v test | tr "\n" ":")"
 block JAVA > "$L/LsoLongRun.java"
 mkdir -p "$L/cls" && javac -proc:none -nowarn -cp "$CP" -d "$L/cls" "$L/LsoLongRun.java" || exit 3
 
 small() {   # the files worth pulling often; broker logs stay on this machine
   mkdir -p "$R/attempt-$1"
   for f in harness.log violations.txt faults.txt rounds.txt counts.txt; do cp "$L/a$1/out/$f" "$R/attempt-$1/" 2>/dev/null; done
+  cp -r "$L/a$1"/out/stuck-round* "$R/attempt-$1/" 2>/dev/null
 }
 end=$(( $(date +%s) + RUN_MINUTES * 60 )) code=0
 for a in $(seq $MAX_ATTEMPTS); do
@@ -64,13 +65,14 @@ for a in $(seq $MAX_ATTEMPTS); do
   [ $c -eq 2 ] || c=3
   [ $code -eq 2 ] || code=$c
   # broker logs from 3 minutes before the first hard violation on (the last 6 minutes when there is none)
-  from=$(awk 2>/dev/null '$3 == "HARD" {printf "%.0f", $1 - 180000; exit}' "$L/a$a/out/violations.txt"); from=${from:-$(( ($(date +%s) - 360) * 1000 ))}
+  from=$(awk 2>/dev/null '$3 == "HARD" {printf "%.0f", $1 - ($4 == "STUCK_LSO" ? 900000 : 180000); exit}' "$L/a$a/out/violations.txt"); from=${from:-$(( ($(date +%s) - 360) * 1000 ))}
   e=$L/a$a/out/evidence; mkdir -p "$e"
   for n in 1 2 3 100; do for f in server unifiedlog; do
-    ls -tr "$L/a$a/out/broker-logs/n$n/$f.log"* 2>/dev/null | xargs -r cat | awk -F'[][]' -v from="$from" '$2 >= from' | head -c 400000000 > "$e/n$n-$f.log"
+    ls -tr "$L/a$a/out/broker-logs/n$n/$f.log"* 2>/dev/null | xargs -r cat | awk -F'[][]' -v from="$from" '/^\[[0-9]+\]/ {on = ($2 >= from)} on' | head -c 400000000 > "$e/n$n-$f.log"
   done; done
   tar czf "$R/evidence-$a.tgz" -C "$L/a$a/out" evidence
-  [ "$(stat -c %s "$R/evidence-$a.tgz")" -lt 1500000000 ] || { rm "$R/evidence-$a.tgz"; say "evidence was too big, dropped"; }
+  max=600000000; [ $a -le 8 ] || max=100000000
+  [ "$(stat -c %s "$R/evidence-$a.tgz")" -lt $max ] || { say "evidence is big, leaving out unifiedlog"; tar czf "$R/evidence-$a.tgz" --exclude='*unifiedlog.log' -C "$L/a$a/out" evidence; }
   rm -rf "$L/a$a/data" "$L/a$a/out/broker-logs"
 done
 say "done, exit code $code"
@@ -177,8 +179,20 @@ public class LsoLongRun {
         final ArrayDeque<Obs> recent = new ArrayDeque<>();                                  // last LSO answers
         Part(TopicPartition tp) { this.tp = tp; }
         synchronized String lastAnswers() { return recent.stream().skip(Math.max(0, recent.size() - 25)).map(o -> o.value + "@" + o.endMs + "/" + o.src).toList().toString(); }
-        /** How many answers carried this value around that time. */
-        synchronized long answersAt(long value, int epoch, long ms) { return recent.isEmpty() || recent.peekFirst().endMs > ms && recent.size() >= 20000 ? Long.MAX_VALUE : recent.stream().filter(o -> o.value == value && o.epoch == epoch && Math.abs(o.endMs - ms) < 1000).count(); }
+        /**
+         * How many answers carried this too high value around that time, before the LSO was lower again. The LSO may
+         * rightly reach the same value once the transaction has ended, those answers do not count.
+         */
+        synchronized long answersAt(long value, int epoch, long ms) {
+            if (recent.isEmpty() || recent.peekFirst().endMs > ms && recent.size() >= 20000) return Long.MAX_VALUE;
+            long n = 0, beforeLower = -1;
+            for (Obs o : recent) {
+                if (o.epoch != epoch || Math.abs(o.endMs - ms) >= 1000) continue;
+                if (o.value == value) n++;
+                else if (o.value < value && n > 0) beforeLower = n;
+            }
+            return beforeLower >= 0 ? beforeLower : n;
+        }
         synchronized void saw(char k, Obs o) {
             if (k == 'L') {
                 recent.addLast(o);
@@ -202,7 +216,7 @@ public class LsoLongRun {
     record Viol(V type, TopicPartition tp, long got, long bound, int epoch, String detail, long ms) { }
     static final Queue<Viol> pending = new ConcurrentLinkedQueue<>();
     static final Map<String, AtomicLong> counts = new ConcurrentSkipListMap<>();
-    static void count(String k) { counts.computeIfAbsent(k, x -> new AtomicLong()).incrementAndGet(); }
+    static long count(String k) { return counts.computeIfAbsent(k, x -> new AtomicLong()).incrementAndGet(); }
     static void count(String k, long n) { counts.computeIfAbsent(k, x -> new AtomicLong()).addAndGet(n); }
     static void violate(V t, TopicPartition tp, long got, long bound, int epoch, String detail) {
         Part p = parts.get(tp);
@@ -743,6 +757,49 @@ public class LsoLongRun {
         } catch (Exception e) { return false; }
     }
 
+    /**
+     * A follower whose fetch failed with an unexpected error stays out of the ISR until its broker restarts. Keep the log
+     * of that broker, restart it and go on, or one stuck replica would end the whole run.
+     */
+    static void healStuckReplicas(Admin a, int round) throws Exception {
+        Set<Integer> behind = new TreeSet<>();
+        for (var t : a.describeTopics(List.of(EXACT, DEL, "__transaction_state")).allTopicNames().get(20, TimeUnit.SECONDS).values())
+            for (var p : t.partitions()) for (var n : p.replicas()) if (!p.isr().contains(n)) {
+                behind.add(n.id()); count("stuck.replica." + t.name());
+                log("STUCK replica %s-%d broker=%d isr=%s round=%d", t.name(), p.partition(), n.id(), p.isr().stream().map(Node::id).toList(), round);
+                Path to = OUT.resolve("stuck-round" + round); Files.createDirectories(to);
+                sh("bash", "-c", "cp -r '" + DATA.resolve("n" + n.id() + "/data/" + t.name() + "-" + p.partition()) + "' '" + to + "/n" + n.id() + "-" + t.name() + "-" + p.partition() + "'; cp '" + DATA.resolve("n" + n.id() + "/data") + "'/*checkpoint* '" + to + "/' || true");
+                sh("bash", "-c", "grep -h -A25 'marked as failed\\|error occurred while processing' '" + OUT.resolve("broker-logs/n" + n.id() + "/server.log") + "' | tail -400 > '" + to + "/n" + n.id() + "-errors.log' || true");
+            }
+        for (int b : behind) {
+            fault("heal broker=" + b); signal(b, "TERM");
+            if (!procs.get(b).waitFor(60, TimeUnit.SECONDS)) kill9(b);
+            start(b);
+        }
+    }
+
+    /**
+     * Known: DeleteRecords up to the log end and a kill -9 of all replicas can cut transaction markers off the log, see
+     * LostMarker.java. The coordinator is done with such a transaction, so the LSO stays for ever. Only for partitions
+     * that did lose their log start: keep what the replicas know, count it, abort by hand and go on. The rest is HARD.
+     */
+    static volatile long lastSettleMs;
+    static void abortLostMarkers(Admin a, int round) throws Exception {
+        Map<TopicPartition, Long> l = ends(a, IsolationLevel.READ_COMMITTED), h = ends(a, IsolationLevel.READ_UNCOMMITTED);
+        for (TopicPartition tp : l.keySet()) {
+            if (l.get(tp).equals(h.get(tp)) || !tp.topic().equals(DEL) || parts.get(tp).startLostMs < lastSettleMs) continue;
+            for (ProducerState ps : a.describeProducers(List.of(tp)).partitionResult(tp).get(20, TimeUnit.SECONDS).activeProducers()) {
+                if (ps.currentTransactionStartOffset().isEmpty()) continue;
+                log("LOST-MARKER %s lso=%d hw=%d logStartLostAt=%s round=%d %s", tp, l.get(tp), h.get(tp), Instant.ofEpochMilli(parts.get(tp).startLostMs), round, ps);
+                if (count("lost.marker") <= 3) for (int i = 1; i <= 3; i++) {
+                    Path to = OUT.resolve("stuck-round" + round); Files.createDirectories(to);
+                    sh("bash", "-c", "cp -r '" + DATA.resolve("n" + i + "/data/" + tp) + "' '" + to + "/n" + i + "-" + tp + "' || true");
+                }
+                a.abortTransaction(new AbortTransactionSpec(tp, ps.producerId(), (short) ps.producerEpoch(), ps.coordinatorEpoch().orElse(0))).all().get(20, TimeUnit.SECONDS);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- judging what the checker saw
     static final AtomicInteger hard = new AtomicInteger();
     static final Queue<Viol> hardList = new ConcurrentLinkedQueue<>();
@@ -820,14 +877,17 @@ public class LsoLongRun {
         long t0 = System.currentTimeMillis();
         if (!waitFor(180, () -> busy.isEmpty())) { log("HARNESS load threads did not park: %s", busy); harnessError = true; return false; }
         for (int i = 1; i <= 3; i++) { if (!procs.get(i).isAlive()) { log("broker %d is dead (exit %d), starting it", i, procs.get(i).exitValue()); count("broker.died"); start(i); } }
+        if (!waitFor(90, () -> healthy(a))) healStuckReplicas(a, round);
         if (!waitFor(180, () -> healthy(a))) {
             log("cluster not healthy after 180 s: %s", a.describeTopics(List.of(EXACT, DEL, "__transaction_state")).allTopicNames().get());
             unhealthy = true; return false;
         }
-        boolean ok = waitFor(QUIESCE_SEC, () -> {
+        BooleanSupplierX same = () -> {
             Map<TopicPartition, Long> l = ends(a, IsolationLevel.READ_COMMITTED), h = ends(a, IsolationLevel.READ_UNCOMMITTED);
             return l.equals(h) && l.equals(ends(a, IsolationLevel.READ_COMMITTED));
-        });
+        };
+        boolean ok = waitFor(60, same);
+        if (!ok) { abortLostMarkers(a, round); ok = waitFor(QUIESCE_SEC, same); }
         if (!ok) {
             Map<TopicPartition, Long> l = ends(a, IsolationLevel.READ_COMMITTED), h = ends(a, IsolationLevel.READ_UNCOMMITTED);
             l.forEach((tp, v) -> { if (!v.equals(h.get(tp))) violate(V.STUCK_LSO, tp, v, h.get(tp), -1, "no writer for " + (System.currentTimeMillis() - t0) + " ms, round " + round); });
@@ -857,6 +917,7 @@ public class LsoLongRun {
         Map<TopicPartition, RecordsToDelete> del = end.entrySet().stream().filter(e -> e.getValue() > 0).collect(Collectors.toMap(Map.Entry::getKey, e -> RecordsToDelete.beforeOffset(e.getValue())));
         waitFor(60, () -> { a.deleteRecords(del).all().get(20, TimeUnit.SECONDS); return true; });
         ledger = new ConcurrentHashMap<>();
+        lastSettleMs = System.currentTimeMillis();
         return true;
     }
     static volatile boolean unhealthy;
@@ -959,6 +1020,8 @@ public class LsoLongRun {
         expect.t("known race: one answer too high", Set.of("read-race:LSO_PAST_OPEN_TXN", "read-race:LSO_BACKWARD"), (Case) p -> { txn(p, 20); ans(p, 'L', 24, 1); ans(p, 'L', 20, 1); });
         expect.t("known race: not when it stays too high", Set.of("HARD:LSO_PAST_OPEN_TXN"), (Case) p -> { txn(p, 20); for (int i = 0; i < 5; i++) ans(p, 'L', 24, 1); });
         expect.t("known race: not across leaders", Set.of("HARD:LSO_BACKWARD"), (Case) p -> { ans(p, 'L', 24, 1); ans(p, 'L', 20, 2); });
+        expect.t("known race: the same value again later does not count", Set.of("read-race:LSO_BACKWARD"), (Case) p -> { ans(p, 'L', 24, 1); ans(p, 'L', 20, 1); for (int i = 0; i < 9; i++) ans(p, 'L', 24, 1); });
+        expect.t("known race: not when many answers were too high", Set.of("HARD:LSO_BACKWARD"), (Case) p -> { for (int i = 0; i < 9; i++) ans(p, 'L', 24, 1); ans(p, 'L', 20, 1); });
         KNOWN_RACE = known;
         System.out.println(bad[0] == 0 ? "self test passed" : bad[0] + " self tests FAILED");
         pending.clear(); parts.clear(); ledger.clear(); counts.clear();
