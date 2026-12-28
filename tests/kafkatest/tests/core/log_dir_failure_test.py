@@ -80,6 +80,8 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
         self.producer_throughput = 1000
         self.num_producers = 1
         self.num_consumers = 1
+        # The size of the second log directory in test_replication_with_full_disk
+        self.full_disk_size = "64m"
 
     def min_cluster_size(self):
         """Override this since we're adding services outside of the constructor"""
@@ -101,6 +103,50 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
             - Validate that every acked message was consumed
         """
 
+        def make_log_dir_inaccessible(broker_node):
+            self.logger.debug("Making log dir %s inaccessible" % (KafkaService.DATA_LOG_DIR_2))
+            cmd = "chmod a-w %s -R" % (KafkaService.DATA_LOG_DIR_2)
+            broker_node.account.ssh(cmd, allow_fail=False)
+
+            if bounce_broker:
+                self.kafka.restart_node(broker_node, clean_shutdown=True)
+
+        self.run_replication_with_log_dir_failure(security_protocol, broker_type, make_log_dir_inaccessible)
+
+    @cluster(num_nodes=10)
+    @matrix(broker_type=["leader", "follower"], security_protocol=["PLAINTEXT"], metadata_quorum=[quorum.isolated_kraft])
+    def test_replication_with_full_disk(self, security_protocol, broker_type, metadata_quorum):
+        """Same as test_replication_with_disk_failure, but the second log directory fails because it runs out of space.
+
+        The second log directory of every broker is a small tmpfs. Filling it up makes the next write to the log
+        directory fail with "No space left on device".
+        """
+
+        # The mount has to exist before the log directory is formatted. It survives the cleanup done when the
+        # service starts, since a mount point can't be removed.
+        for node in self.kafka.nodes:
+            cmd = "mkdir -p %s && sudo mount -t tmpfs -o size=%s,uid=$(id -u),gid=$(id -g) tmpfs %s" % \
+                  (KafkaService.DATA_LOG_DIR_2, self.full_disk_size, KafkaService.DATA_LOG_DIR_2)
+            node.account.ssh(cmd, allow_fail=False)
+
+        def fill_up_log_dir(broker_node):
+            self.logger.debug("Filling up log dir %s" % (KafkaService.DATA_LOG_DIR_2))
+            # dd fails once there is no space left, which is what we want
+            cmd = "dd if=/dev/zero of=%s/filler bs=1M" % (KafkaService.DATA_LOG_DIR_2)
+            broker_node.account.ssh(cmd, allow_fail=True)
+
+        try:
+            self.run_replication_with_log_dir_failure(security_protocol, broker_type, fill_up_log_dir)
+        finally:
+            # A lazy unmount works while the brokers are still running and lets the service remove its directories
+            for node in self.kafka.nodes:
+                node.account.ssh("sudo umount -l %s" % (KafkaService.DATA_LOG_DIR_2), allow_fail=True)
+
+    def run_replication_with_log_dir_failure(self, security_protocol, broker_type, fail_log_dir):
+        """Start the cluster, call fail_log_dir with the broker whose second log directory has to fail, and verify
+        that the log directory goes offline while the cluster and the broker keep working.
+        """
+
         self.kafka.security_protocol = security_protocol
         self.kafka.interbroker_security_protocol = security_protocol
         if self.kafka.quorum_info.using_kraft:
@@ -117,7 +163,7 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
                                             consumer_timeout_ms=60000, message_validator=is_int)
             self.start_producer_and_consumer()
 
-            # Get a replica of the partition of topic2 and make its log directory offline by changing the log dir's permission.
+            # Get a replica of the partition of topic2 and make its log directory offline.
             # We assume that partition of topic2 is created in the second log directory of respective brokers.
             broker_node = select_node(self, broker_type, self.topic2)
             broker_idx = self.kafka.idx(broker_node)
@@ -131,12 +177,7 @@ class LogDirFailureTest(ProduceConsumeValidateTest):
             for path in [topic_1_partition_0, topic_2_partition_0, offset_topic_partition_0]:
                 assert path_exists(broker_node, path), "%s should exist" % path
 
-            self.logger.debug("Making log dir %s inaccessible" % (KafkaService.DATA_LOG_DIR_2))
-            cmd = "chmod a-w %s -R" % (KafkaService.DATA_LOG_DIR_2)
-            broker_node.account.ssh(cmd, allow_fail=False)
-
-            if bounce_broker:
-                self.kafka.restart_node(broker_node, clean_shutdown=True)
+            fail_log_dir(broker_node)
 
             # Verify the following:
             # 1) The broker with offline log directory is not the leader of the partition of topic2
