@@ -17,6 +17,7 @@
 package org.apache.kafka.storage.internals.log;
 
 import org.apache.kafka.common.InvalidRecordException;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.compress.Compression;
@@ -94,6 +95,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.DigestException;
@@ -138,8 +141,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 public class UnifiedLogTest {
 
@@ -4194,6 +4200,169 @@ public class UnifiedLogTest {
             mockTime.milliseconds(), 1, 0, TransactionVersion.TV_0.featureLevel()));
         assertThrows(KafkaStorageException.class, () -> log.appendAsLeader(LogTestUtils.singletonRecords(null, null), 0));
         assertThrows(KafkaStorageException.class, () -> TestUtils.records(LogTestUtils.readLog(log, 0, 4096).records).iterator().next().offset());
+    }
+
+    /**
+     * A write to a segment that is already open fails when the disk fails or is full. Unlike a failure to create a
+     * file, this cannot be simulated by changing the permissions of the log dir.
+     */
+    @Test
+    public void testAppendFailureMarksLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        FileRecords records = log.activeSegment().log();
+        doThrow(new IOException("No space left on device")).when(records).append(any(MemoryRecords.class));
+
+        assertThrows(KafkaStorageException.class, () -> log.appendAsLeader(LogTestUtils.singletonRecords("b".getBytes()), 0));
+        assertTrue(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+        assertEquals(1L, log.logEndOffset());
+    }
+
+    @Test
+    public void testFlushFailureMarksLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        FileRecords records = log.activeSegment().log();
+        doThrow(new IOException("Input/output error")).when(records).flush();
+
+        assertThrows(KafkaStorageException.class, () -> log.flush(false));
+        assertTrue(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+        assertEquals(0L, log.recoveryPoint());
+    }
+
+    /**
+     * A fetch reads the batches of the segment to find the position of the fetch offset. The batches are read behind
+     * an iterator, which cannot throw an IOException, so the failed read reaches the log as an unchecked exception.
+     */
+    @Test
+    public void testReadFailureDuringFetchMarksLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        IOException readFailure = new IOException("Input/output error");
+        failReads(log.activeSegment().log(), readFailure);
+
+        KafkaStorageException e = assertThrows(KafkaStorageException.class, () -> LogTestUtils.readLog(log, 0, 4096));
+        assertEquals(readFailure, e.getCause());
+        assertTrue(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+    }
+
+    /**
+     * An append reads the first batch of the active segment, unless its timestamp is already known, to decide whether
+     * the segment has to be rolled.
+     */
+    @Test
+    public void testReadFailureDuringAppendMarksLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        IOException readFailure = new IOException("Input/output error");
+        failReads(log.activeSegment().log(), readFailure);
+
+        KafkaStorageException e = assertThrows(KafkaStorageException.class,
+            () -> log.appendAsLeader(LogTestUtils.singletonRecords("b".getBytes()), 0));
+        assertEquals(readFailure, e.getCause());
+        assertTrue(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+        assertEquals(1L, log.logEndOffset());
+    }
+
+    /**
+     * The file of a segment may be closed while it is read, by a deletion or a shutdown. That says nothing about the
+     * disk, so the log dir must stay online.
+     */
+    @Test
+    public void testClosedChannelDuringReadDoesNotMarkLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        failReads(log.activeSegment().log(), new ClosedChannelException());
+
+        KafkaException e = assertThrows(KafkaException.class, () -> LogTestUtils.readLog(log, 0, 4096));
+        assertEquals(KafkaException.class, e.getClass());
+        assertFalse(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+    }
+
+    /**
+     * A batch that ends before its size says it should is a corrupt record, not a failure of the disk.
+     */
+    @Test
+    public void testTruncatedBatchDuringReadDoesNotMarkLogDirOffline() throws IOException {
+        LogDirFailureChannel logDirFailureChannel = new LogDirFailureChannel(10);
+        UnifiedLog log = createLogWithSpiedFileRecords(logDirFailureChannel);
+        log.appendAsLeader(LogTestUtils.singletonRecords("a".getBytes()), 0);
+        FileChannel truncated = mock(FileChannel.class);
+        when(truncated.read(any(ByteBuffer.class), anyLong())).thenReturn(-1);
+        doReturn(truncated).when(log.activeSegment().log()).channel();
+
+        assertThrows(CorruptRecordException.class, () -> LogTestUtils.readLog(log, 0, 4096));
+        assertFalse(logDirFailureChannel.hasOfflineLogDir(logDir.getParent()));
+    }
+
+    private static void failReads(FileRecords spiedRecords, IOException failure) throws IOException {
+        FileChannel unreadable = mock(FileChannel.class);
+        when(unreadable.read(any(ByteBuffer.class), anyLong())).thenThrow(failure);
+        doReturn(unreadable).when(spiedRecords).channel();
+    }
+
+    /**
+     * Creates a log whose segments keep their records in a spied {@link FileRecords}, so that a test can make the
+     * reads, the writes or the flushes of the file of a segment fail the way they do on a failing disk.
+     */
+    private UnifiedLog createLogWithSpiedFileRecords(LogDirFailureChannel logDirFailureChannel) throws IOException {
+        LogConfig config = new LogConfig(new Properties());
+        TopicPartition topicPartition = UnifiedLog.parseTopicPartitionName(logDir);
+        LogSegments segments = new LogSegments(topicPartition) {
+            @Override
+            public LogSegment add(LogSegment segment) {
+                FileRecords records = spy(segment.log());
+                // The batches of a spy still belong to the spied instance. Make them read through the spy.
+                doAnswer(invocation -> records.batchesFrom(0)).when(records).batches();
+                return super.add(new LogSegment(
+                    records,
+                    LazyIndex.forOffset(segment.offsetIndexFile(), segment.baseOffset(), config.maxIndexSize),
+                    LazyIndex.forTime(segment.timeIndexFile(), segment.baseOffset(), config.maxIndexSize),
+                    segment.txnIndex(),
+                    segment.baseOffset(),
+                    config.indexInterval,
+                    segment.rollJitterMs(),
+                    mockTime));
+            }
+        };
+        LeaderEpochFileCache leaderEpochCache = UnifiedLog.createLeaderEpochCache(
+            logDir, topicPartition, logDirFailureChannel, Optional.empty(), mockTime.scheduler);
+        ProducerStateManager producerStateManager = new ProducerStateManager(topicPartition, logDir,
+            maxTransactionTimeoutMs, producerStateManagerConfig, mockTime);
+        LoadedLogOffsets offsets = new LogLoader(
+            logDir,
+            topicPartition,
+            config,
+            mockTime.scheduler,
+            mockTime,
+            logDirFailureChannel,
+            true,
+            segments,
+            0L,
+            0L,
+            leaderEpochCache,
+            producerStateManager,
+            new ConcurrentHashMap<>(),
+            false
+        ).load();
+        LocalLog localLog = new LocalLog(logDir, config, segments, offsets.recoveryPoint(),
+            offsets.nextOffsetMetadata(), mockTime.scheduler, mockTime, topicPartition, logDirFailureChannel);
+        UnifiedLog log = new UnifiedLog(offsets.logStartOffset(),
+            localLog,
+            brokerTopicStats,
+            TransactionLogConfig.PRODUCER_ID_EXPIRATION_CHECK_INTERVAL_MS_DEFAULT,
+            leaderEpochCache,
+            producerStateManager,
+            Optional.empty(),
+            false,
+            LogOffsetsListener.NO_OP_OFFSETS_LISTENER);
+        logsToClose.add(log);
+        return log;
     }
 
     @Test

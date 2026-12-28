@@ -25,6 +25,7 @@ import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.network.FileReadException;
 import org.apache.kafka.common.record.internal.FileLogInputStream;
 import org.apache.kafka.common.record.internal.FileRecords;
+import org.apache.kafka.common.record.internal.FileRecordsReadException;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
@@ -864,7 +865,8 @@ public class LocalLog {
 
     /**
      * Invokes the provided function and handles any IOException raised by the function by marking the
-     * provided directory offline.
+     * provided directory offline. A failed read of the file of a segment while iterating over its record batches
+     * cannot be raised as an IOException; it is raised as a {@link FileRecordsReadException} and handled the same way.
      *
      * @param logDirFailureChannel Used to asynchronously handle log directory failure.
      * @param logDir               The log directory to be marked offline during an IOException.
@@ -882,10 +884,19 @@ public class LocalLog {
         try {
             return function.execute();
         } catch (IOException ioe) {
-            String errorMsg = errorMsgSupplier.get();
-            logDirFailureChannel.maybeAddOfflineLogDir(logDir, errorMsg, ioe);
-            throw new KafkaStorageException(errorMsg, ioe);
+            throw offlineLogDir(logDirFailureChannel, logDir, errorMsgSupplier, ioe);
+        } catch (FileRecordsReadException e) {
+            throw offlineLogDir(logDirFailureChannel, logDir, errorMsgSupplier, e.getCause());
         }
+    }
+
+    private static KafkaStorageException offlineLogDir(LogDirFailureChannel logDirFailureChannel,
+                                                       String logDir,
+                                                       Supplier<String> errorMsgSupplier,
+                                                       IOException ioe) {
+        String errorMsg = errorMsgSupplier.get();
+        logDirFailureChannel.maybeAddOfflineLogDir(logDir, errorMsg, ioe);
+        return new KafkaStorageException(errorMsg, ioe);
     }
 
     /**

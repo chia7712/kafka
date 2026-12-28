@@ -556,7 +556,12 @@ public class FileRecords extends AbstractRecords implements Closeable {
         else
             end = this.sizeInBytes();
         FileLogInputStream inputStream = new FileLogInputStream(this, start, end);
-        return new RecordBatchIterator<>(inputStream);
+        return new RecordBatchIterator<>(inputStream) {
+            @Override
+            protected KafkaException readFailure(IOException e) {
+                return FileRecordsReadException.of("Failed to read the next record batch from " + FileRecords.this, e);
+            }
+        };
     }
 
     public static FileRecords open(File file,

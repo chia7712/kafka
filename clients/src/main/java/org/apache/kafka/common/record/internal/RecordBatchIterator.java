@@ -41,7 +41,15 @@ class RecordBatchIterator<T extends RecordBatch> extends AbstractIterator<T> {
         } catch (EOFException e) {
             throw new CorruptRecordException("Unexpected EOF while attempting to read the next batch", e);
         } catch (IOException e) {
-            throw new KafkaException(e);
+            throw readFailure(e);
         }
+    }
+
+    /**
+     * The exception to throw when reading the next batch from the input stream fails for another reason than
+     * reaching the end of the stream.
+     */
+    protected KafkaException readFailure(IOException e) {
+        return new KafkaException(e);
     }
 }

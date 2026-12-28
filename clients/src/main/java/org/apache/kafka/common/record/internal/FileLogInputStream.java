@@ -16,7 +16,6 @@
  */
 package org.apache.kafka.common.record.internal;
 
-import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.CorruptRecordException;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.record.internal.AbstractLegacyRecordBatch.LegacyFileChannelRecordBatch;
@@ -182,7 +181,7 @@ public class FileLogInputStream implements LogInputStream<FileLogInputStream.Fil
                 Utils.readFully(channel, buffer, position);
                 buffer.limit(limit);
             } catch (IOException e) {
-                throw new KafkaException("Failed to read record batch at position " + position + " from " + fileRecords, e);
+                throw FileRecordsReadException.of("Failed to read record batch at position " + position + " from " + fileRecords, e);
             }
         }
 
@@ -216,7 +215,7 @@ public class FileLogInputStream implements LogInputStream<FileLogInputStream.Fil
                 buffer.rewind();
                 return toMemoryRecordBatch(buffer);
             } catch (IOException e) {
-                throw new KafkaException("Failed to load record batch at position " + position + " from " + fileRecords, e);
+                throw FileRecordsReadException.of("Failed to load record batch at position " + position + " from " + fileRecords, e);
             }
         }
 

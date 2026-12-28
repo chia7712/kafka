@@ -19,6 +19,7 @@ package org.apache.kafka.common.record.internal;
 import org.apache.kafka.common.InvalidRecordException;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.compress.Compression;
+import org.apache.kafka.common.errors.CorruptRecordException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.network.FileReadException;
@@ -801,6 +802,87 @@ public class FileRecordsTest {
     // Records each notification as a list of the handler's arguments
     private static FileRecords.TransferFailureHandler recordingHandler(List<List<Object>> notifications) {
         return (records, position, count, e) -> notifications.add(List.of(records, position, count, e));
+    }
+
+    /**
+     * The batches of a file are read behind an iterator, which cannot throw an IOException. A failed read must still
+     * be told from the other failures of the iteration, so that the owner of the file can treat it as a storage failure.
+     */
+    @Test
+    public void testBatchIterationReportsReadFailure() throws IOException {
+        FileChannel fileChannel = fileChannelOfSize(1024);
+        IOException readFailure = new IOException("Input/output error");
+        when(fileChannel.read(any(ByteBuffer.class), anyLong())).thenThrow(readFailure);
+        FileRecords records = recordsOn(fileChannel, 1024);
+
+        FileRecordsReadException e = assertThrows(FileRecordsReadException.class,
+            () -> records.batches().iterator().hasNext());
+        assertSame(readFailure, e.getCause());
+    }
+
+    /**
+     * The file may be closed while its batches are iterated over, by a deletion or a shutdown. That says nothing
+     * about the medium.
+     */
+    @Test
+    public void testBatchIterationDoesNotReportClosedChannelAsReadFailure() throws IOException {
+        FileChannel fileChannel = fileChannelOfSize(1024);
+        when(fileChannel.read(any(ByteBuffer.class), anyLong())).thenThrow(new ClosedChannelException());
+        FileRecords records = recordsOn(fileChannel, 1024);
+
+        KafkaException e = assertThrows(KafkaException.class, () -> records.batches().iterator().hasNext());
+        assertEquals(KafkaException.class, e.getClass());
+    }
+
+    @Test
+    public void testBatchIterationReportsEndOfFileAsCorruptRecord() throws IOException {
+        FileChannel fileChannel = fileChannelOfSize(1024);
+        when(fileChannel.read(any(ByteBuffer.class), anyLong())).thenReturn(-1);
+        FileRecords records = recordsOn(fileChannel, 1024);
+
+        assertThrows(CorruptRecordException.class, () -> records.batches().iterator().hasNext());
+    }
+
+    /**
+     * A batch found by the iteration is loaded only when it is used, so the read can also fail then.
+     */
+    @Test
+    public void testBatchLoadReportsReadFailure() throws IOException {
+        FileChannel fileChannel = readableFileChannel();
+        FileLogInputStream.FileChannelRecordBatch batch =
+            recordsOn(fileChannel, Integer.MAX_VALUE).batches().iterator().next();
+        IOException readFailure = new IOException("Input/output error");
+        when(fileChannel.read(any(ByteBuffer.class), anyLong())).thenThrow(readFailure);
+
+        FileRecordsReadException loadFailure = assertThrows(FileRecordsReadException.class, batch::maxTimestamp);
+        assertSame(readFailure, loadFailure.getCause());
+        FileRecordsReadException copyFailure = assertThrows(FileRecordsReadException.class,
+            () -> batch.writeTo(ByteBuffer.allocate(batch.sizeInBytes())));
+        assertSame(readFailure, copyFailure.getCause());
+    }
+
+    @Test
+    public void testBatchLoadDoesNotReportTruncationOrClosedChannelAsReadFailure() throws IOException {
+        FileChannel fileChannel = readableFileChannel();
+        Iterator<FileLogInputStream.FileChannelRecordBatch> batches =
+            recordsOn(fileChannel, Integer.MAX_VALUE).batches().iterator();
+        FileLogInputStream.FileChannelRecordBatch truncated = batches.next();
+        FileLogInputStream.FileChannelRecordBatch closed = batches.next();
+        when(fileChannel.read(any(ByteBuffer.class), anyLong()))
+            .thenReturn(-1)
+            .thenThrow(new ClosedChannelException());
+
+        assertEquals(KafkaException.class, assertThrows(KafkaException.class, truncated::maxTimestamp).getClass());
+        assertEquals(KafkaException.class, assertThrows(KafkaException.class, closed::maxTimestamp).getClass());
+    }
+
+    // A file channel that reads the file of the test records until its reads are stubbed otherwise
+    private FileChannel readableFileChannel() throws IOException {
+        FileChannel readable = fileRecords.channel();
+        FileChannel fileChannel = fileChannelOfSize(readable.size());
+        when(fileChannel.read(any(ByteBuffer.class), anyLong()))
+            .thenAnswer(invocation -> readable.read(invocation.getArgument(0), invocation.<Long>getArgument(1)));
+        return fileChannel;
     }
 
     private static FileChannel fileChannelOfSize(long size) throws IOException {
