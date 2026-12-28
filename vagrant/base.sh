@@ -134,6 +134,9 @@ popd
 # Install iperf
 apt-get install -y iperf traceroute
 
+# Install strace, which injects I/O errors in log_dir_failure_test.py
+apt-get install -y strace
+
 # Test multiple Kafka versions
 # We want to use the latest Scala version per Kafka version
 # Previously we could not pull in Scala 2.12 builds, because Scala 2.12 requires Java 8 and we were running the system
