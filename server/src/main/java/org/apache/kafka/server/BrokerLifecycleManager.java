@@ -344,11 +344,35 @@ public class BrokerLifecycleManager {
                     // Send the next heartbeat immediately in order to let the controller
                     // begin processing the controlled shutdown as soon as possible.
                     scheduleNextCommunicationImmediately();
+                    scheduleControlledShutdownTimeout();
                 }
                 default -> {
                     logger.info("Skipping controlled shutdown because we are in state {}.", state);
                     beginShutdown();
                 }
+            }
+        }
+    }
+
+    /**
+     * Give up on the controlled shutdown if no successful heartbeat response arrives within the session timeout.
+     * By then an active controller would have fenced this broker and moved its leaders already, and without an
+     * active controller nobody can move them, so there is nothing left to wait for. Each successful response
+     * restarts the timeout, so a controller which is still moving the leaders is not affected.
+     */
+    private void scheduleControlledShutdownTimeout() {
+        eventQueue.scheduleDeferred("controlledShutdownTimeout",
+                new EventQueue.DeadlineFunction(time.nanoseconds() + MILLISECONDS.toNanos(config.brokerSessionTimeoutMs())),
+                new ControlledShutdownTimeoutEvent());
+    }
+
+    private class ControlledShutdownTimeoutEvent implements EventQueue.Event {
+        @Override
+        public void run() {
+            if (state == BrokerState.PENDING_CONTROLLED_SHUTDOWN) {
+                logger.warn("Giving up on controlled shutdown because no successful heartbeat response was received " +
+                        "from the controller within {} ms.", config.brokerSessionTimeoutMs());
+                beginShutdown();
             }
         }
     }
@@ -677,6 +701,7 @@ public class BrokerLifecycleManager {
                         }
                         case PENDING_CONTROLLED_SHUTDOWN -> {
                             if (!responseData.shouldShutDown()) {
+                                scheduleControlledShutdownTimeout();
                                 logger.info("The broker is in PENDING_CONTROLLED_SHUTDOWN state, still waiting " +
                                         "for the active controller.");
                                 if (!gotControlledShutdownResponse) {

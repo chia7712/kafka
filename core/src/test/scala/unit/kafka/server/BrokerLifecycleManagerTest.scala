@@ -150,10 +150,7 @@ class BrokerLifecycleManagerTest {
     }
   }
 
-  @Test
-  def testControlledShutdown(): Unit = {
-    val context = new RegistrationTestContext(configProperties)
-    manager = new BrokerLifecycleManager(context.config, context.time, "controlled-shutdown-", logDirs)
+  private def startAndBeginControlledShutdown(context: RegistrationTestContext): Unit = {
     val controllerNode = new Node(3000, "localhost", 8021)
     context.controllerNodeProvider.node.set(controllerNode)
     context.mockClient.prepareResponseFrom(new BrokerRegistrationResponse(
@@ -183,7 +180,9 @@ class BrokerLifecycleManagerTest {
       assertEquals(BrokerState.PENDING_CONTROLLED_SHUTDOWN, manager.state)
       assertTrue(context.mockClient.hasInFlightRequests)
     }
+  }
 
+  private def respondToControlledShutdownHeartbeat(context: RegistrationTestContext, shouldShutDown: Boolean): Unit = {
     context.mockClient.respond(
       (body: AbstractRequest) => {
         body match {
@@ -194,15 +193,66 @@ class BrokerLifecycleManagerTest {
             false
         }
       },
-      new BrokerHeartbeatResponse(new BrokerHeartbeatResponseData().setShouldShutDown(true))
+      new BrokerHeartbeatResponse(new BrokerHeartbeatResponseData().setShouldShutDown(shouldShutDown))
     )
+  }
 
+  private def awaitControlledShutdown(context: RegistrationTestContext): Unit = {
     TestUtils.retry(10000) {
       context.poll()
       manager.eventQueue.wakeup()
       assertEquals(BrokerState.SHUTTING_DOWN, manager.state)
     }
     manager.controlledShutdownFuture.get()
+  }
+
+  @Test
+  def testControlledShutdown(): Unit = {
+    val context = new RegistrationTestContext(configProperties)
+    manager = new BrokerLifecycleManager(context.config, context.time, "controlled-shutdown-", logDirs)
+    startAndBeginControlledShutdown(context)
+    respondToControlledShutdownHeartbeat(context, shouldShutDown = true)
+    awaitControlledShutdown(context)
+  }
+
+  @Test
+  def testControlledShutdownGivesUpWithoutHeartbeatResponse(): Unit = {
+    val context = new RegistrationTestContext(configProperties)
+    manager = new BrokerLifecycleManager(context.config, context.time, "controlled-shutdown-no-response-", logDirs)
+    startAndBeginControlledShutdown(context)
+
+    // The heartbeat is in flight, but the controller never responds to it.
+    context.time.sleep(context.config.brokerSessionTimeoutMs / 2)
+    manager.eventQueue.wakeup()
+    assertFalse(manager.controlledShutdownFuture.isDone)
+    assertEquals(BrokerState.PENDING_CONTROLLED_SHUTDOWN, manager.state)
+
+    context.time.sleep(context.config.brokerSessionTimeoutMs)
+    awaitControlledShutdown(context)
+  }
+
+  @Test
+  def testControlledShutdownKeepsWaitingWhileControllerResponds(): Unit = {
+    val context = new RegistrationTestContext(configProperties)
+    manager = new BrokerLifecycleManager(context.config, context.time, "controlled-shutdown-slow-", logDirs)
+    startAndBeginControlledShutdown(context)
+
+    // The total wait is longer than the session timeout, but each response restarts the timeout.
+    for (_ <- 0 until 4) {
+      context.time.sleep(context.config.brokerSessionTimeoutMs / 2)
+      respondToControlledShutdownHeartbeat(context, shouldShutDown = false)
+      // The next heartbeat is sent only after the response has been handled.
+      TestUtils.retry(10000) {
+        context.time.sleep(context.config.brokerHeartbeatIntervalMs)
+        context.poll()
+        manager.eventQueue.wakeup()
+        assertTrue(context.mockClient.hasInFlightRequests)
+      }
+      assertEquals(BrokerState.PENDING_CONTROLLED_SHUTDOWN, manager.state)
+    }
+
+    respondToControlledShutdownHeartbeat(context, shouldShutDown = true)
+    awaitControlledShutdown(context)
   }
 
   def prepareResponse[T<:AbstractRequest](ctx: RegistrationTestContext, response: AbstractResponse): Future[T] = {
