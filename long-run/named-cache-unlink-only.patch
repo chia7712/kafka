@@ -1,0 +1,52 @@
+diff --git a/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java b/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
+index 2e02c6a..3290b6f 100644
+--- a/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
++++ b/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
+@@ -263,6 +263,8 @@ class NamedCache {
+         final LRUNode eldest = tail;
+         currentSizeBytes -= eldest.size();
+         remove(eldest);
++        eldest.previous = null;
++        eldest.next = null;
+         cache.remove(eldest.key);
+         if (eldest.entry.isDirty()) {
+             flush(eldest);
+@@ -291,6 +293,8 @@ class NamedCache {
+         }
+ 
+         remove(node);
++        node.previous = null;
++        node.next = null;
+         dirtyKeys.remove(key);
+         currentSizeBytes -= node.size();
+         return node.entry();
+diff --git a/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java b/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
+index 9743eb0..bce159e 100644
+--- a/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
++++ b/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
+@@ -317,4 +317,23 @@ public class NamedCacheTest {
+     public void shouldReturnNullIfKeyIsNull() {
+         assertNull(cache.get(null));
+     }
+-}
+\ No newline at end of file
++
++    @Test
++    public void shouldUnlinkRemovedNodes() {
++        cache.setListener(entries -> { });
++        for (byte i = 0; i < 4; i++) {
++            cache.put(Bytes.wrap(new byte[] {i}), new LRUCacheEntry(new byte[]{i}));
++        }
++        // a removed node that still points to its neighbours keeps them reachable once it is in the old generation
++        final NamedCache.LRUNode evicted = cache.tail();
++        cache.evict();
++        assertNull(evicted.previous());
++        assertNull(evicted.next());
++
++        final NamedCache.LRUNode deleted = cache.head().next();
++        cache.delete(deleted.key());
++        assertNull(deleted.previous());
++        assertNull(deleted.next());
++        assertSame(cache.tail(), cache.head().next());
++    }
++}

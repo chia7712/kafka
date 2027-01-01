@@ -1,0 +1,238 @@
+diff --git a/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java b/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
+index 2e02c6a..0ba0ab1 100644
+--- a/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
++++ b/streams/src/main/java/org/apache/kafka/streams/state/internals/NamedCache.java
+@@ -27,9 +27,11 @@ import org.slf4j.LoggerFactory;
+ 
+ import java.util.ArrayList;
+ import java.util.Collections;
++import java.util.HashMap;
+ import java.util.Iterator;
+ import java.util.LinkedHashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.NavigableMap;
+ import java.util.Set;
+ import java.util.TreeMap;
+@@ -40,7 +42,10 @@ class NamedCache {
+     private final String name;
+     private final String storeName;
+     private final String taskName;
+-    private final NavigableMap<Bytes, LRUNode> cache = new TreeMap<>();
++    // every point lookup goes to the hash index
++    private final Map<Bytes, LRUNode> index = new HashMap<>();
++    // only serves range scans, so it is built by the first one and kept up to date from then on
++    private NavigableMap<Bytes, LRUNode> sorted;
+     private Set<Bytes> dirtyKeys = new LinkedHashSet<>();
+     private int dirtyKeysPeak;
+     private ThreadCache.DirtyEntryFlushListener listener;
+@@ -172,7 +177,7 @@ class NamedCache {
+                 )
+             );
+         }
+-        LRUNode node = cache.get(key);
++        LRUNode node = index.get(key);
+         if (node != null) {
+             numOverwrites++;
+ 
+@@ -183,7 +188,10 @@ class NamedCache {
+             node = new LRUNode(key, value);
+             // put element
+             putHead(node);
+-            cache.put(key, node);
++            index.put(key, node);
++            if (sorted != null) {
++                sorted.put(key, node);
++            }
+         }
+         if (value.isDirty()) {
+             // first remove and then add so we can maintain ordering as the arrival order of the records.
+@@ -213,7 +221,7 @@ class NamedCache {
+     }
+ 
+     private LRUNode getInternal(final Bytes key) {
+-        final LRUNode node = cache.get(key);
++        final LRUNode node = index.get(key);
+         if (node == null) {
+             numReadMisses++;
+ 
+@@ -263,7 +271,12 @@ class NamedCache {
+         final LRUNode eldest = tail;
+         currentSizeBytes -= eldest.size();
+         remove(eldest);
+-        cache.remove(eldest.key);
++        eldest.previous = null;
++        eldest.next = null;
++        index.remove(eldest.key);
++        if (sorted != null) {
++            sorted.remove(eldest.key);
++        }
+         if (eldest.entry.isDirty()) {
+             flush(eldest);
+         }
+@@ -284,24 +297,29 @@ class NamedCache {
+     }
+ 
+     synchronized LRUCacheEntry delete(final Bytes key) {
+-        final LRUNode node = cache.remove(key);
++        final LRUNode node = index.remove(key);
+ 
+         if (node == null) {
+             return null;
+         }
+ 
++        if (sorted != null) {
++            sorted.remove(key);
++        }
+         remove(node);
++        node.previous = null;
++        node.next = null;
+         dirtyKeys.remove(key);
+         currentSizeBytes -= node.size();
+         return node.entry();
+     }
+ 
+     public long size() {
+-        return cache.size();
++        return index.size();
+     }
+ 
+     public boolean isEmpty() {
+-        return cache.isEmpty();
++        return index.isEmpty();
+     }
+ 
+     synchronized Iterator<Bytes> keyRange(final Bytes from, final Bytes to, final boolean toInclusive) {
+@@ -314,17 +332,24 @@ class NamedCache {
+         return keySetIterator(rangeSet, false);
+     }
+ 
++    private NavigableMap<Bytes, LRUNode> sorted() {
++        if (sorted == null) {
++            sorted = new TreeMap<>(index);
++        }
++        return sorted;
++    }
++
+     private Set<Bytes> computeSubSet(final Bytes from, final Bytes to, final boolean toInclusive) {
+         if (from == null && to == null) {
+-            return cache.navigableKeySet();
++            return sorted().navigableKeySet();
+         } else if (from == null) {
+-            return cache.headMap(to, toInclusive).keySet();
++            return sorted().headMap(to, toInclusive).keySet();
+         } else if (to == null) {
+-            return cache.tailMap(from, true).keySet();
++            return sorted().tailMap(from, true).keySet();
+         } else if (from.compareTo(to) > 0) {
+             return Collections.emptyNavigableSet();
+         } else {
+-            return cache.navigableKeySet().subSet(from, true, to, toInclusive);
++            return sorted().navigableKeySet().subSet(from, true, to, toInclusive);
+         }
+     }
+ 
+@@ -337,11 +362,11 @@ class NamedCache {
+     }
+ 
+     synchronized Iterator<Bytes> allKeys() {
+-        return keySetIterator(cache.navigableKeySet(), true);
++        return keySetIterator(sorted().navigableKeySet(), true);
+     }
+ 
+     synchronized Iterator<Bytes> reverseAllKeys() {
+-        return keySetIterator(cache.navigableKeySet(), false);
++        return keySetIterator(sorted().navigableKeySet(), false);
+     }
+ 
+     synchronized LRUCacheEntry first() {
+@@ -375,7 +400,8 @@ class NamedCache {
+         listener = null;
+         currentSizeBytes = 0;
+         dirtyKeys.clear();
+-        cache.clear();
++        index.clear();
++        sorted = null;
+         streamsMetrics.removeAllCacheLevelSensors(Thread.currentThread().getName(), taskName, storeName);
+     }
+ 
+diff --git a/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java b/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
+index 9743eb0..bfa26dc 100644
+--- a/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
++++ b/streams/src/test/java/org/apache/kafka/streams/state/internals/NamedCacheTest.java
+@@ -31,8 +31,11 @@ import org.junit.jupiter.api.Test;
+ 
+ import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.Iterator;
+ import java.util.List;
++import java.util.Random;
+ import java.util.Set;
++import java.util.TreeSet;
+ 
+ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+@@ -317,4 +320,61 @@ public class NamedCacheTest {
+     public void shouldReturnNullIfKeyIsNull() {
+         assertNull(cache.get(null));
+     }
+-}
+\ No newline at end of file
++
++    @Test
++    public void shouldReturnSortedRangesWhileKeysAreAddedAndRemoved() {
++        final Random random = new Random(7);
++        final TreeSet<Bytes> expected = new TreeSet<>();
++        cache.setListener(entries -> { });
++        for (int i = 0; i < 20000; i++) {
++            final Bytes key = Bytes.wrap(new byte[] {(byte) random.nextInt(), (byte) random.nextInt(4)});
++            final int op = random.nextInt(10);
++            if (op < 6) {
++                cache.put(key, new LRUCacheEntry(new byte[]{1}, new RecordHeaders(), true, 0, 0, 0, "", rawKey, rawValue));
++                expected.add(key);
++            } else if (op < 8) {
++                assertEquals(expected.remove(key), cache.delete(key) != null);
++            } else if (!expected.isEmpty()) {
++                expected.remove(cache.tail().key());
++                cache.evict();
++            }
++            assertEquals(expected.contains(key), cache.get(key) != null);
++            assertEquals(expected.size(), cache.size());
++            // the first range scan comes late, so the keys above are put before the sorted map exists
++            if (i > 1000 && i % 50 == 0) {
++                final Bytes from = Bytes.wrap(new byte[] {(byte) 40});
++                final Bytes to = Bytes.wrap(new byte[] {(byte) 200, 2});
++                assertEquals(new ArrayList<>(expected), toList(cache.allKeys()));
++                assertEquals(new ArrayList<>(expected.descendingSet()), toList(cache.reverseAllKeys()));
++                assertEquals(new ArrayList<>(expected.subSet(from, true, to, true)), toList(cache.keyRange(from, to, true)));
++                assertEquals(new ArrayList<>(expected.headSet(to, false)), toList(cache.keyRange(null, to, false)));
++                assertEquals(new ArrayList<>(expected.tailSet(from, true).descendingSet()), toList(cache.reverseKeyRange(from, null)));
++            }
++        }
++    }
++
++    private static List<Bytes> toList(final Iterator<Bytes> iterator) {
++        final List<Bytes> keys = new ArrayList<>();
++        iterator.forEachRemaining(keys::add);
++        return keys;
++    }
++
++    @Test
++    public void shouldUnlinkRemovedNodes() {
++        cache.setListener(entries -> { });
++        for (byte i = 0; i < 4; i++) {
++            cache.put(Bytes.wrap(new byte[] {i}), new LRUCacheEntry(new byte[]{i}));
++        }
++        // a removed node that still points to its neighbours keeps them reachable once it is in the old generation
++        final NamedCache.LRUNode evicted = cache.tail();
++        cache.evict();
++        assertNull(evicted.previous());
++        assertNull(evicted.next());
++
++        final NamedCache.LRUNode deleted = cache.head().next();
++        cache.delete(deleted.key());
++        assertNull(deleted.previous());
++        assertNull(deleted.next());
++        assertSame(cache.tail(), cache.head().next());
++    }
++}
