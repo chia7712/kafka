@@ -1,0 +1,8 @@
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def fix = { rh ->
+    def r = rh.maven { url = mirror; name = 'gmirror' }
+    rh.remove(r); rh.addFirst(r)
+    rh.all { repo -> if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith('https://repo.maven.apache.org')) repo.url = mirror }
+}
+settingsEvaluated { s -> s.pluginManagement.repositories.gradlePluginPortal(); fix(s.pluginManagement.repositories) }
+allprojects { p -> fix(p.buildscript.repositories); fix(p.repositories) }

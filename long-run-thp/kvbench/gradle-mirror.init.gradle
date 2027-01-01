@@ -1,0 +1,23 @@
+// Maven Central answers 429 (Too Many Requests) to busy addresses. Use Google's mirror of Maven Central first.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def swap = { repo ->
+    if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith('https://repo.maven.apache.org')) {
+        repo.url = mirror
+    }
+}
+beforeSettings { settings ->
+    settings.pluginManagement.repositories {
+        maven { url = mirror }
+        gradlePluginPortal()
+    }
+}
+settingsEvaluated { settings ->
+    settings.pluginManagement.repositories.all(swap)
+}
+allprojects {
+    buildscript.repositories {
+        maven { url = mirror }
+    }
+    buildscript.repositories.all(swap)
+    repositories.all(swap)
+}

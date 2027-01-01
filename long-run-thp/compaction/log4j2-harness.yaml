@@ -1,0 +1,23 @@
+# The cleaner logs a few INFO lines per clean in a broker, so it does here too. They go to a file.
+Configuration:
+  Appenders:
+    Console:
+      name: OUT
+      PatternLayout:
+        pattern: "[%d] %p %m (%c)%n"
+    File:
+      name: CLEANER
+      fileName: "${sys:kc.logs}/cleaner.log"
+      PatternLayout:
+        pattern: "[%d] %p %m (%c)%n"
+  Loggers:
+    Root:
+      level: WARN
+      AppenderRef:
+        ref: OUT
+    Logger:
+      - name: org.apache.kafka.storage.internals.log.Cleaner
+        level: INFO
+        additivity: false
+        AppenderRef:
+          ref: CLEANER
