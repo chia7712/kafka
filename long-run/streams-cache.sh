@@ -10,6 +10,7 @@ if ! command -v javac > /dev/null || ! javac -version 2>&1 | grep -q ' 21'; then
 fi
 echo "building $(git rev-parse --short HEAD)" | tee "$RESULTS_DIR/progress.md"
 ./gradlew -q --no-daemon :core:jar :streams:jar :tools:jar -PscalaVersion=2.13
+./gradlew --stop > /dev/null; sleep 10   # nothing of the build may run beside the measurements
 export KAFKA_DIST=$PWD KSC_HOME=$HOME/kscache
 args=(--rounds 3)
 if (( $(nproc) < 16 )); then   # a small machine only shows whether this works
