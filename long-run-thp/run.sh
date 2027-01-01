@@ -61,8 +61,8 @@ python3 -I "$here/compare.py" cleaner "$RESULTS_DIR" | tee "$RESULTS_DIR/compact
 echo "produce、fetch、commit 的比較進行中，細節看 run.log" > "$RESULTS_DIR/progress.md"
 $K run thp $kvargs --skip-done || say "FAILED: kvbench run ended with an error"
 say "vmstat: $(vm)"
-$K report thp --brief > "$RESULTS_DIR/kvbench-brief.txt" 2>&1
-cp "$KVBENCH_HOME"/results/thp/kvbench-report.txt "$RESULTS_DIR" 2> /dev/null
+$K report thp --brief > "$RESULTS_DIR/kvbench-report.log" 2>&1
+cp "$KVBENCH_HOME"/results/thp/kvbench-{brief,report}.txt "$RESULTS_DIR" || say "FAILED: no kvbench report"
 {
   echo "$T，$(nproc) 核"; echo; echo '```'
   cat "$RESULTS_DIR/compaction.txt"; echo
