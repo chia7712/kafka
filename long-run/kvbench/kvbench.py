@@ -1139,6 +1139,8 @@ class Measurement:
                 cfg['retention.bytes'] = -1
                 cfg['segment.bytes'] = 256 << 20
             cl.tool('topic', {'topic': 'kv', 'parts': parts, 'rf': rf}, cfg=cfg)
+            if parts * rf >= 1000:      # let every broker take its replicas first, or 3.9 to 4.4 lose the first batches (KAFKA-15591)
+                time.sleep(15)
             ncc = len(self.lay[1])
             producers = scaled(case, 'producers', max(1, min(8, int(round(ncc * 0.67)))), scale if 'producers' in case else 1)
             props = {'acks': case.get('acks', 'all'), 'batch.size': case.get('batch', '65536'), 'linger.ms': case.get('linger', '5'),
