@@ -29,8 +29,8 @@ if [ "${MODE:-}" = disk ]; then
   disk=$PWD/../thp-data; mkdir -p "$disk"; disk=$(realpath "$disk")
   case $(stat -f -c %T "$disk") in tmpfs|ramfs) fail "$disk 不是硬碟";; esac
   export KVBENCH_DATA=$disk/kvbench KCOMPACT_DATA=$disk/kcompact KVBENCH_DISK_GB=40
-  part=$(df --output=source "$disk" | tail -1); dev=$(lsblk -no PKNAME "$part" | head -1); dev=${dev:-$(basename "$part")}
-  lsblk -d -o NAME,MODEL,SIZE,ROTA,SCHED "/dev/$dev"; cat /proc/sys/vm/dirty_background_ratio /proc/sys/vm/dirty_ratio | paste -sd' '
+  dev=$(findmnt -no MAJ:MIN -T "$disk" | tr -d ' ')
+  lsblk -o NAME,MAJ:MIN,MODEL,SIZE,ROTA,SCHED,MOUNTPOINTS; cat /proc/sys/vm/dirty_background_ratio /proc/sys/vm/dirty_ratio | paste -sd' '
   # 先量硬碟寫多快 (MB/s)，避開 page cache
   speed=$(LC_ALL=C dd if=/dev/zero of="$disk/probe" bs=4M count=$(( big ? 2048 : 256 )) oflag=direct 2>&1 | awk '/copied/{b=$1; for(i=1;i<=NF;i++) if($i=="s,") t=$(i-1); printf "%d", b/t/1e6}')
   rm -f "$disk/probe"
@@ -67,7 +67,7 @@ tail -n 12 "$RESULTS_DIR/kvbench-setup.log"
     k=broker; [[ $c == *CompactionBench* ]] && k=cleaner
     x=$(grep -o -- '-Xmx[0-9]*[a-zA-Z]' <<< "$c" | tail -1)
     awk -v h="$k${x:--} $v" '/^Rss:/{r=$2} /^AnonHugePages:/{a=$2} END{if(r)print h, int(r/1024), int(a/1024)}' /proc/$p/smaps_rollup 2> /dev/null
-  done; [ -n "$disk" ] && awk -v d="$dev" -v t="$(date +%s)" '$3==d{print t, $6, $10, $13}' /proc/diskstats >> "$RESULTS_DIR/disk.txt"
+  done; [ -n "$disk" ] && awk -v d="$dev" -v t="$(date +%s)" '$1":"$2==d{print t, $6, $10, $13}' /proc/diskstats >> "$RESULTS_DIR/disk.txt"
   done ) > "$RESULTS_DIR/memory.txt" & watcher=$!
 
 compaction() {  # round side
