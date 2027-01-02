@@ -128,6 +128,8 @@ class MiniKdc(KafkaPathResolverMixin, Service):
 
     def stop_node(self, node):
         self.logger.info("Stopping %s on %s" % (type(self).__name__, node.account.hostname))
+        from kafkatest.services.kafka.kafka import debug_stop  # DEBUG ONLY
+        debug_stop(self.context, "%s stop" % self.who_am_i(node))
         node.account.kill_java_processes("MiniKdc", clean_shutdown=True, allow_fail=False)
 
     def clean_node(self, node):

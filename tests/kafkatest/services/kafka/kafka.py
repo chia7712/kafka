@@ -18,6 +18,7 @@ import math
 import os.path
 import re
 import signal
+import sys
 import time
 
 from ducktape.services.service import Service
@@ -35,6 +36,15 @@ from kafkatest.version import DEV_BRANCH
 from kafkatest.version import KafkaVersion
 from kafkatest.version import get_version
 from kafkatest.services.kafka.util import fix_opts_for_new_jvm, get_log4j_config_param, get_log4j_config
+
+
+def debug_stop(context, message):
+    """DEBUG ONLY: same format as the ducktape runner log, so the CI console keeps the line"""
+    args = context.injected_args or {}
+    sys.stdout.write("[INFO:%s,000]: KDC-ORDER %s/%s/%s: %s\n" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), args.get("metadata_quorum"), args.get("failure_mode"),
+        args.get("security_protocol"), message))
+    sys.stdout.flush()
 
 
 class KafkaListener:
@@ -1031,6 +1041,26 @@ class KafkaService(KafkaPathResolverMixin, JmxMixin, Service):
         return sum(1 for node in self.combined_nodes if self.pids(node))
 
     def stop_node(self, node, clean_shutdown=True, timeout_sec=60):
+        # DEBUG ONLY: show the stop order on the CI console
+        kdc = self.minikdc or (self.isolated_kafka.minikdc if self.isolated_kafka else None)
+        if kdc is None:
+            return self._stop_node(node, clean_shutdown, timeout_sec)
+        try:
+            kdc_alive = len(kdc.nodes[0].account.java_pids("MiniKdc")) > 0
+        except (RemoteCommandError, ValueError):
+            kdc_alive = False
+        begin = time.time()
+        result = "ok"
+        try:
+            self._stop_node(node, clean_shutdown, timeout_sec)
+        except Exception as e:
+            result = "ERROR %s" % e
+            raise
+        finally:
+            debug_stop(self.context, "%s %s kdc_alive=%s took=%.1fs %s" %
+                       (self.who_am_i(node), "clean" if clean_shutdown else "hard", kdc_alive, time.time() - begin, result))
+
+    def _stop_node(self, node, clean_shutdown=True, timeout_sec=60):
         pids = self.pids(node)
         cluster_has_combined_controllers = self.quorum_info.has_brokers and self.quorum_info.has_controllers
         force_sigkill_due_to_too_few_combined_controllers = False
