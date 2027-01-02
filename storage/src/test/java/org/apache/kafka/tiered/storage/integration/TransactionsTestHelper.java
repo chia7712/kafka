@@ -913,12 +913,31 @@ public class TransactionsTestHelper {
         }
     }
 
+    // Measurement only: fails on purpose so that the CI summary prints the milliseconds of each step.
+    private static class StepTiming {
+        private final long startNs = System.nanoTime();
+        private long lastNs = startNs;
+        private final StringBuilder steps = new StringBuilder();
+
+        void mark(String step) {
+            var now = System.nanoTime();
+            steps.append(' ').append(step).append('=').append((now - lastNs) / 1_000_000);
+            lastNs = now;
+        }
+
+        void report() {
+            throw new AssertionError("TIMING all=" + (lastNs - startNs) / 1_000_000 + steps);
+        }
+    }
+
     public static void testFailureToFenceEpoch(
             ClusterInstance clusterInstance,
             boolean isTV2Enabled,
             Map<String, String> topicConfig
     ) throws Exception {
+        var timing = new StepTiming();
         createTopicsWithConfig(clusterInstance, topicConfig);
+            timing.mark("topic");
         var tp = new TopicPartition(TOPIC1, 0);
         long producerId;
         int initialProducerEpoch;
@@ -927,17 +946,22 @@ public class TransactionsTestHelper {
         try (var producer1 = createTransactionalProducer(
                 clusterInstance, "transactional-producer", 60000, 60000, 120000, 1000)) {
             producer1.initTransactions();
+            timing.mark("p1init");
 
             producer1.beginTransaction();
             producer1.send(producerRecordWithExpectedTransactionStatus(TOPIC1, 0, "4", "4", true));
             producer1.commitTransaction();
+            timing.mark("p1txn");
 
             var initialProducers = waitForActiveProducers(clusterInstance, tp);
             producerId = initialProducers.get(0).producerId();
             initialProducerEpoch = initialProducers.get(0).producerEpoch();
+            timing.mark("wait1");
 
             clusterInstance.shutdownBroker(0);
+            timing.mark("down0");
             clusterInstance.shutdownBroker(1);
+            timing.mark("down1");
 
             try (var producer2 = createTransactionalProducer(
                     clusterInstance, "transactional-producer", 60000, 1000, 120000, 30000)) {
@@ -948,9 +972,12 @@ public class TransactionsTestHelper {
                 } catch (Exception e) {
                     throw new AssertionError("Got an unexpected exception from initTransactions", e);
                 }
+            timing.mark("p2init");
             }
+            timing.mark("p2close");
 
             restartDeadBrokers(clusterInstance);
+            timing.mark("restart");
 
             try {
                 producer1.beginTransaction();
@@ -959,19 +986,24 @@ public class TransactionsTestHelper {
             } catch (Exception e) {
                 throw new AssertionError("Got an unexpected exception from beginTransaction", e);
             }
+            timing.mark("begin");
         }
+            timing.mark("p1close");
 
         try (var producer3 = createTransactionalProducer(clusterInstance, "transactional-producer")) {
             producer3.initTransactions();
+            timing.mark("p3init");
 
             producer3.beginTransaction();
             producer3.send(producerRecordWithExpectedTransactionStatus(TOPIC1, 0, "4", "4", true));
             producer3.commitTransaction();
+            timing.mark("p3txn");
 
             var finalProducers = waitForActiveProducers(clusterInstance, tp);
             var finalEntry = finalProducers.stream()
                     .filter(p -> p.producerId() == producerId)
                     .findFirst().orElseThrow();
+            timing.mark("wait3");
 
             if (!isTV2Enabled) {
                 assertEquals(initialProducerEpoch + 1, finalEntry.producerEpoch());
@@ -979,6 +1011,8 @@ public class TransactionsTestHelper {
                 assertTrue(initialProducerEpoch + 1 <= finalEntry.producerEpoch());
             }
         }
+        timing.mark("p3close");
+        timing.report();
     }
 
     public static void testEmptyAbortAfterCommit(
