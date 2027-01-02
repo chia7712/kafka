@@ -1172,7 +1172,8 @@ class Measurement:
                 self.load('prod', 'KvLoad', 'consume', {'topic': 'kv', 'consumers': consumers, 'group': 'kv-catchup',
                                                          'from': 'earliest', 'loop': 1}, cprops)
                 result['meta']['consumers'] = consumers
-            fixed_first = kind in ('tail', 'share') and fixed_rate and not calibrate
+            only = os.environ.get('KVBENCH_FIXED_ONLY') and fixed_rate and not calibrate     # no flat-out window: it would only measure the disk
+            fixed_first = (kind in ('tail', 'share') or only) and fixed_rate and not calibrate
             if fixed_first:
                 write_rate(self.rate_file, fixed_rate)
             self.sleep(o['warmup'] if not calibrate else max(10, o['warmup'] // 2))
@@ -1182,6 +1183,8 @@ class Measurement:
             if fixed_first:
                 # consumers that fall behind in a flat-out window would carry the backlog into the latency numbers
                 result['windows']['fixed'] = self.fixed_window(fixed_rate)
+                if only:
+                    return result
                 write_rate(self.rate_file, 0)
                 self.sleep(o['settle'])
                 result['windows']['max'] = self.window('max', o['measure'])

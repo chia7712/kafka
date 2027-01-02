@@ -22,6 +22,16 @@ if what == 'cleaner':
         if all(r.values()):
             a, b = (st.median(r[s]) for s in ('off', 'thp'))
             print(f"  {case:10} off {r['off']} thp {r['thp']}  time {100 * (b / a - 1):+.1f}%")
+elif what == 'disk':
+    # /proc/diskstats every 10 s: time, sectors read, sectors written, ms busy
+    rows = [list(map(int, l.split())) for l in open(os.path.join(top, 'disk.txt'))]
+    start = int(open(os.path.join(top, 'kvbench-start')).read())
+    for name, part in (('cleaner', [r for r in rows if r[0] < start]), ('kvbench', [r for r in rows if r[0] >= start])):
+        if len(part) > 1:
+            a, b = part[0], part[-1]
+            secs = b[0] - a[0]
+            print(f'disk during {name}: read {(b[1] - a[1]) * 512 / 1e6 / secs:.0f} MB/s, written {(b[2] - a[2]) * 512 / 1e6 / secs:.0f} MB/s, '
+                  f'busy {(b[3] - a[3]) / 10 / secs:.0f}% of {secs} s')
 else:
     seen = collections.defaultdict(list)
     for line in open(os.path.join(top, 'memory.txt')):
