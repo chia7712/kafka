@@ -763,7 +763,10 @@ class ControllerApis(
             resource)
           ApiError.NONE
         } catch {
-          case t: Throwable => ApiError.fromThrowable(t)
+          case t: Throwable =>
+            // DEBUG ONLY: return the stack trace to the client
+            val e = ApiError.fromThrowable(t)
+            new ApiError(e.error, "SERVER SIDE: " + t + t.getStackTrace.take(12).mkString("\n    at ", "\n    at ", ""))
         }
         brokerLoggerResponses.add(new AlterConfigsResourceResponse().
           setResourceName(resource.resourceName()).

@@ -42,13 +42,13 @@ import org.apache.kafka.common.acl.AclOperation;
 import org.apache.kafka.common.acl.AclPermissionType;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.InvalidUpdateVersionException;
 import org.apache.kafka.common.errors.MismatchedEndpointTypeException;
 import org.apache.kafka.common.errors.UnsupportedEndpointTypeException;
 import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.metrics.KafkaMetric;
 import org.apache.kafka.common.metrics.Metrics;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.resource.PatternType;
 import org.apache.kafka.common.resource.ResourcePattern;
 import org.apache.kafka.common.resource.ResourceType;
@@ -83,11 +83,11 @@ import static org.apache.kafka.server.config.ServerConfigs.AUTHORIZER_CLASS_NAME
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 @ClusterTestDefaults(types = {Type.KRAFT})
 public class BootstrapControllersIntegrationTest {
@@ -298,18 +298,33 @@ public class BootstrapControllersIntegrationTest {
     }
 
     private void testSetNullLogLevel(ClusterInstance clusterInstance, boolean usingBootstrapControllers) {
-        var nodeIds = usingBootstrapControllers ? clusterInstance.controllerIds() : clusterInstance.brokerIds();
-        try (var admin = Admin.create(adminConfig(clusterInstance, usingBootstrapControllers))) {
-            for (var nodeId : nodeIds) {
-                var resource = new ConfigResource(BROKER_LOGGER, String.valueOf(nodeId));
-                var op = new AlterConfigOp(new ConfigEntry(LoggingController.ROOT_LOGGER, null), AlterConfigOp.OpType.SET);
-                var exception = assertThrows(ExecutionException.class,
-                    () -> admin.incrementalAlterConfigs(Map.of(resource, List.of(op))).all().get(1, TimeUnit.MINUTES));
-                assertInstanceOf(InvalidRequestException.class, exception.getCause());
-                assertEquals("Null value not supported for : " + LoggingController.ROOT_LOGGER,
-                    exception.getCause().getMessage());
+        fail("replaced by testDebugNullLogLevel");
+    }
+
+    // DEBUG ONLY: always fails, to print what happened
+    @ClusterTest(controllers = 3)
+    public void testDebugNullLogLevel(ClusterInstance clusterInstance) throws Exception {
+        var out = new StringBuilder();
+        for (var byControllers : List.of(true, false)) {
+            try (var admin = Admin.create(adminConfig(clusterInstance, byControllers))) {
+                for (var nodeId : byControllers ? clusterInstance.controllerIds() : clusterInstance.brokerIds()) {
+                    var before = admin.describeMetadataQuorum().quorumInfo().get(1, TimeUnit.MINUTES);
+                    var resource = new ConfigResource(BROKER_LOGGER, String.valueOf(nodeId));
+                    var op = new AlterConfigOp(new ConfigEntry(LoggingController.ROOT_LOGGER, null), AlterConfigOp.OpType.SET);
+                    var exception = assertThrows(ExecutionException.class,
+                        () -> admin.incrementalAlterConfigs(Map.of(resource, List.of(op))).all().get(1, TimeUnit.MINUTES));
+                    // longer than the default election timeout, so that a failover would show
+                    Thread.sleep(5000);
+                    var after = admin.describeMetadataQuorum().quorumInfo().get(1, TimeUnit.MINUTES);
+                    out.append("\nRESULT ").append(byControllers ? "controller " : "broker ").append(nodeId)
+                        .append(": error=").append(Errors.forException(exception.getCause()))
+                        .append(", leader/epoch before=").append(before.leaderId()).append("/").append(before.leaderEpoch())
+                        .append(" after=").append(after.leaderId()).append("/").append(after.leaderEpoch())
+                        .append("\n  ").append(exception.getCause());
+                }
             }
         }
+        fail(out.toString());
     }
 
     private void verifySocketServerMaxConnectionsUpdated(Object node, int expectedMaxConnections) throws Exception {
