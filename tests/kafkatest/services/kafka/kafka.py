@@ -624,6 +624,10 @@ class KafkaService(KafkaPathResolverMixin, JmxMixin, Service):
                     if other_service and other_service != self:
                         nodes_for_kdc += other_service.nodes
                     self.minikdc = MiniKdc(self.context, nodes_for_kdc, extra_principals = add_principals)
+                    # Ducktape stops services in the reverse order in which they are registered. The KDC is created
+                    # after Kafka, so it would be stopped first, and brokers and controllers could no longer
+                    # authenticate new connections during shutdown. Move it to the front, so it is stopped last.
+                    self.context.services._services.move_to_end(id(self.minikdc), last=False)
                     self.minikdc.start()
 
     def alive(self, node):
