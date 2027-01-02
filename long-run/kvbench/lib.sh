@@ -11,6 +11,12 @@ mkdir -p "$KVBENCH_HOME" "$HOME/jdks"
 UNTIL=$(( DEADLINE - 1200 ))
 say() { echo "$(date '+%m-%d %H:%M:%S') $*"; }
 
+no_auto_update() {  # 只動這台用完就刪的機器：GCP 的 runner 曾在系統自動更新的時段被重啟，跑到一半就沒了
+  command -v systemctl > /dev/null || return 0
+  sudo -n systemctl disable --now apt-daily.timer apt-daily-upgrade.timer || true
+  sudo -n mkdir -p /etc/needrestart/conf.d && echo "\$nrconf{restart} = 'l';" | sudo -n tee /etc/needrestart/conf.d/zz-list-only.conf > /dev/null || true
+}
+
 install_jdk() {  # 主版本：三個版本都用 Azul Zulu，不混發行商
   local major=$1 dir meta url sha
   dir=$HOME/jdks/zulu$major
@@ -33,7 +39,7 @@ prepare() {  # 實驗名稱...
 }
 
 save() {  # 每分鐘把進度和結果放到 RESULTS_DIR，被停掉也看得到
-  { echo '```'; tail -n 12 "$RESULTS_DIR/kvbench.log"; echo '```'; } > "$RESULTS_DIR/progress.md.new"
+  { echo '```'; tail -n 6 "$RESULTS_DIR/kvbench.log"; echo '```'; python3 "$here/table.py" "$KVBENCH_HOME/results" || true; } > "$RESULTS_DIR/progress.md.new"
   mv "$RESULTS_DIR/progress.md.new" "$RESULTS_DIR/progress.md"
   (cd "$KVBENCH_HOME" && tar -cf - $(find results -name 'result.json' -o -name 'run.json' -o -name 'calib.json' -o -name 'kvbench-*.txt' 2> /dev/null) 2> /dev/null) | tar -xf - -C "$RESULTS_DIR" 2> /dev/null || true
 }
@@ -52,3 +58,4 @@ exec > >(tee "$RESULTS_DIR/kvbench.log") 2>&1
 (while sleep 60; do save; done) & saver=$!
 trap 'kill $saver 2> /dev/null || true; python3 "$here/kvbench.py" stop || true; save' EXIT
 trap 'exit 143' TERM
+no_auto_update
