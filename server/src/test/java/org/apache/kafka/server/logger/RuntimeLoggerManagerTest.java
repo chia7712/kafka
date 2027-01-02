@@ -100,6 +100,16 @@ public class RuntimeLoggerManagerTest {
     }
 
     @Test
+    public void testValidateNullLogLevelNotAllowed() {
+        assertEquals("Null value not supported for : " + LOG.getName(),
+            Assertions.assertThrows(InvalidRequestException.class,
+                () -> MANAGER.validateLogLevelConfigs(List.of(new AlterableConfig().
+                    setName(LOG.getName()).
+                    setConfigOperation(OpType.SET.id()).
+                    setValue(null)))).getMessage());
+    }
+
+    @Test
     public void testValidateSetRootLogLevelConfig() {
         MANAGER.validateLogLevelConfigs(List.of(new AlterableConfig().
                 setName(LoggingController.ROOT_LOGGER).

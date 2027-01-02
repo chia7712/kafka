@@ -42,6 +42,7 @@ import org.apache.kafka.common.acl.AclOperation;
 import org.apache.kafka.common.acl.AclPermissionType;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
+import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.InvalidUpdateVersionException;
 import org.apache.kafka.common.errors.MismatchedEndpointTypeException;
 import org.apache.kafka.common.errors.UnsupportedEndpointTypeException;
@@ -60,6 +61,7 @@ import org.apache.kafka.metadata.authorizer.StandardAuthorizer;
 import org.apache.kafka.network.SocketServerConfigs;
 import org.apache.kafka.server.common.MetadataVersion;
 import org.apache.kafka.server.config.QuotaConfig;
+import org.apache.kafka.server.logger.LoggingController;
 import org.apache.kafka.test.TestUtils;
 
 import java.util.Collection;
@@ -76,10 +78,12 @@ import static org.apache.kafka.clients.admin.AdminClientConfig.BOOTSTRAP_SERVERS
 import static org.apache.kafka.clients.admin.ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG;
 import static org.apache.kafka.clients.admin.ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG;
 import static org.apache.kafka.common.config.ConfigResource.Type.BROKER;
+import static org.apache.kafka.common.config.ConfigResource.Type.BROKER_LOGGER;
 import static org.apache.kafka.server.config.ServerConfigs.AUTHORIZER_CLASS_NAME_CONFIG;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -279,6 +283,31 @@ public class BootstrapControllersIntegrationTest {
                 // Verify MAX_CONNECTION_CREATION_RATE_CONFIG is also updated
                 // The default config value should be used (per-broker config doesn't set this)
                 verifySocketServerMaxConnectionCreationRateUpdated(node, Integer.parseInt(defaultConnectionRateValue));
+            }
+        }
+    }
+
+    @ClusterTest
+    public void testSetNullLogLevelByControllers(ClusterInstance clusterInstance) {
+        testSetNullLogLevel(clusterInstance, true);
+    }
+
+    @ClusterTest
+    public void testSetNullLogLevel(ClusterInstance clusterInstance) {
+        testSetNullLogLevel(clusterInstance, false);
+    }
+
+    private void testSetNullLogLevel(ClusterInstance clusterInstance, boolean usingBootstrapControllers) {
+        var nodeIds = usingBootstrapControllers ? clusterInstance.controllerIds() : clusterInstance.brokerIds();
+        try (var admin = Admin.create(adminConfig(clusterInstance, usingBootstrapControllers))) {
+            for (var nodeId : nodeIds) {
+                var resource = new ConfigResource(BROKER_LOGGER, String.valueOf(nodeId));
+                var op = new AlterConfigOp(new ConfigEntry(LoggingController.ROOT_LOGGER, null), AlterConfigOp.OpType.SET);
+                var exception = assertThrows(ExecutionException.class,
+                    () -> admin.incrementalAlterConfigs(Map.of(resource, List.of(op))).all().get(1, TimeUnit.MINUTES));
+                assertInstanceOf(InvalidRequestException.class, exception.getCause());
+                assertEquals("Null value not supported for : " + LoggingController.ROOT_LOGGER,
+                    exception.getCause().getMessage());
             }
         }
     }

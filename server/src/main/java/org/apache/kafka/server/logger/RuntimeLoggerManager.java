@@ -130,8 +130,11 @@ public class RuntimeLoggerManager {
             }
             switch (opType) {
                 case SET:
-                    validateLoggerNameExists(loggerName);
                     String logLevel = op.value();
+                    if (logLevel == null) {
+                        throw new InvalidRequestException("Null value not supported for : " + loggerName);
+                    }
+                    validateLoggerNameExists(loggerName);
                     if (!LogLevelConfig.VALID_LOG_LEVELS.contains(logLevel)) {
                         throw new InvalidConfigurationException("Cannot set the log level of " +
                             loggerName + " to " + logLevel + " as it is not a supported log level. " +
