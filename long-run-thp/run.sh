@@ -45,7 +45,8 @@ produce-lz4  produce size=1024 comp=lz4 payload=text rate=$(( half * 2 ))
 commits      commits size=100 parts=50 consumers=400 rate=20000
 C
   K="$K --cases-file $work/cases.conf"
-  kvcases="produce-1k tail produce-rf3 produce-lz4 commits"
+  kvcases=${CASES:-produce-1k tail produce-rf3 produce-lz4 commits}
+  [ -n "${CASES:-}" ] && crounds=0
 fi
 trap '[ -n "$watcher" ] && kill $watcher; $K stop > /dev/null 2>&1; $C stop > /dev/null 2>&1; rm -rf /dev/shm/kvbench-data /dev/shm/kcompact-data ${disk:+"$disk"}' EXIT
 trap 'exit 143' TERM
@@ -83,7 +84,7 @@ for ((i = 1; i <= crounds; i++)); do
   if (( i % 2 )); then compaction $i off; compaction $i thp; else compaction $i thp; compaction $i off; fi
 done
 say "vmstat: $(vm)"; date +%s > "$RESULTS_DIR/kvbench-start"
-python3 -I "$here/compare.py" cleaner "$RESULTS_DIR" | tee "$RESULTS_DIR/compaction.txt"
+(( crounds )) && python3 -I "$here/compare.py" cleaner "$RESULTS_DIR" | tee "$RESULTS_DIR/compaction.txt" || echo "這次不跑 log cleaner" > "$RESULTS_DIR/compaction.txt"
 
 echo "produce、fetch、commit 的比較進行中，細節看 run.log" > "$RESULTS_DIR/progress.md"
 KVBENCH_FIXED_ONLY=${disk:+1} $K run thp $kvcases $kvargs --skip-done || say "FAILED: kvbench run ended with an error"
